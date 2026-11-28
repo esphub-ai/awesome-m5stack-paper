@@ -9,7 +9,7 @@ export const versionPattern =
   /^([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?|[0-9a-f]{7,40})$/;
 
 const sharedBuildFiles = new Set(["sdk.version", "scripts/build.py", ".github/workflows/projects.yml"]);
-const sharedBuildPrefixes = ["common/", "projects/common/"];
+const sharedBuildPrefixes = ["common/"];
 const metadataFilePattern = /^(?:project\.json|.*\.(?:webp|png|jpe?g))$/i;
 
 function isSharedBuildInput(file) {
