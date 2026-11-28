@@ -1,0 +1,9 @@
+{
+  "id": "ce04f8f6-1434-4c2a-aef9-932d35b09957",
+  "name": "Paper Color SHT40",
+  "description": "Read the onboard SHT40 and show temperature and humidity at startup and every two minutes.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/sht40"
+}

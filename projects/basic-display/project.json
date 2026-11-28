@@ -1,0 +1,9 @@
+{
+  "id": "0cf1d865-04dc-4cb9-88c1-eee9588abc3e",
+  "name": "Paper Color Basic Display",
+  "description": "Show a red frame, colored lettering, panel information and a six-color swatch on the Paper Color display.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/display"
+}

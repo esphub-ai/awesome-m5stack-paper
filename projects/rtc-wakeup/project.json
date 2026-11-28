@@ -1,0 +1,9 @@
+{
+  "id": "62afa6bf-e82a-4019-a91c-7bd4618d97b6",
+  "name": "Paper Color RTC Wakeup",
+  "description": "Press Button A to sleep and restart after five seconds using the onboard RTC.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/wakeup#rtc-wakeup-for-esp32-s3"
+}

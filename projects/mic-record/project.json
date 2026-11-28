@@ -1,0 +1,9 @@
+{
+  "id": "e7505ebd-a36b-471f-8dd8-78a8165337ad",
+  "name": "Paper Color Mic Record",
+  "description": "Hold Button A to record audio, then release it to play the recording on the onboard speaker.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/mic"
+}

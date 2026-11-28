@@ -1,0 +1,9 @@
+{
+  "id": "3ba591cb-73f9-4ec7-8cf4-05f8c685e9ee",
+  "name": "PaperDIY Scroll Text",
+  "description": "Scroll multilingual text on the display with an offscreen canvas. Replace the string or adjust the font and scroll speed.",
+  "boards": [
+    "m5stack/paper-diy"
+  ],
+  "upstream": "https://github.com/m5stack/M5GFX/blob/28d47949bdc84f30881623476f555398e2194313/examples/Basic/LongTextScroll/LongTextScroll.ino"
+}

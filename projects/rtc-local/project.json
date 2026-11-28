@@ -1,0 +1,9 @@
+{
+  "id": "d667b518-0e2d-4cf9-8f14-5b183b4ce9e3",
+  "name": "Paper Color RTC Local",
+  "description": "Set the onboard RTC to a sample local date and time, then refresh the displayed clock each minute.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/rtc"
+}

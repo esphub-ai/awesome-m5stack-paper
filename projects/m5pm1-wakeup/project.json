@@ -1,0 +1,9 @@
+{
+  "id": "4a097de1-72c9-497f-b708-cb43b3eae23b",
+  "name": "Paper Color M5PM1 Wakeup",
+  "description": "Use M5PM1 timers to schedule power-on with Button A or power-off with Button B.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/wakeup#m5pm1-timer-wakeup"
+}

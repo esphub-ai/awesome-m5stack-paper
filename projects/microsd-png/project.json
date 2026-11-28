@@ -1,0 +1,9 @@
+{
+  "id": "9a251476-52e2-40ef-a326-32954399e307",
+  "name": "Paper Color MicroSD PNG",
+  "description": "Display two PNG files from the microSD card, switching images once a minute.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/microsd"
+}

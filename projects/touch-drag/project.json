@@ -1,0 +1,9 @@
+{
+  "id": "2075dc2b-43b4-4321-bb9e-2f868be8f2b4",
+  "name": "PaperS3 Touch Drag",
+  "description": "Drag colored boxes on the touchscreen. Edit the touch handlers and drawing code to build an interactive interface.",
+  "boards": [
+    "m5stack/papers3"
+  ],
+  "upstream": "https://github.com/m5stack/M5Unified/blob/96576a14247ddc935149145aa6b51943464120f1/examples/Basic/Touch/DragDrop/DragDrop.ino"
+}

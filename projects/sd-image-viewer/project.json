@@ -1,0 +1,9 @@
+{
+  "id": "6e99bcb1-521d-43d1-ad42-794a43eb5df5",
+  "name": "Paper Color SD Image Viewer",
+  "description": "Browse JPEG, PNG and BMP images on microSD with A/B or a configurable slideshow.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://github.com/3110/m5stack-image-viewer/tree/d5867307e58664dd492bac6ae6ac7b40e5d0c798"
+}

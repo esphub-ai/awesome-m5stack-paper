@@ -1,0 +1,3 @@
+dependencies:
+  photo_frame:
+    path: "${EH_PROJECT_DIR}/photo_frame"

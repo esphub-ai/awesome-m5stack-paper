@@ -1,0 +1,12 @@
+{
+  "id": "c8f80666-f109-4649-93f6-ba6b4728d9af",
+  "name": "Paper Bar Graph",
+  "description": "Animate colored bars and peak markers on the onboard display. Change the palette or feed sensor readings into the plotted heights.",
+  "boards": [
+    "m5stack/paper-v11",
+    "m5stack/papermono",
+    "m5stack/papermono-lite",
+    "m5stack/papers3"
+  ],
+  "upstream": "https://github.com/m5stack/M5GFX/blob/28d47949bdc84f30881623476f555398e2194313/examples/Basic/BarGraph/BarGraph.ino"
+}

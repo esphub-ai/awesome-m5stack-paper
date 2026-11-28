@@ -1,0 +1,9 @@
+{
+  "id": "ae5851dc-6579-4854-bb02-662f6342f3ec",
+  "name": "Paper Color Speaker Tone",
+  "description": "Play alternating 4 kHz and 8 kHz tones on the onboard speaker.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/speaker"
+}

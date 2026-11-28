@@ -1,0 +1,9 @@
+{
+  "id": "4d7f3892-eb08-4669-ab28-ab22e3d2f3fc",
+  "name": "Paper Color Easy Tag",
+  "description": "Choose one of three microSD PNG name tags with A, B or C, then retain the image in deep sleep.",
+  "boards": [
+    "m5stack/paper-color"
+  ],
+  "upstream": "https://github.com/nananauno/M5PEasyTag/tree/bcef44354ad910c78c55e15124aa4fd0853947fd"
+}
