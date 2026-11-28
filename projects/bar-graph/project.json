@@ -8,5 +8,9 @@
     "m5stack/papermono-lite",
     "m5stack/papers3"
   ],
-  "upstream": "https://github.com/m5stack/M5GFX/blob/28d47949bdc84f30881623476f555398e2194313/examples/Basic/BarGraph/BarGraph.ino"
+  "upstream": "https://github.com/m5stack/M5GFX/blob/28d47949bdc84f30881623476f555398e2194313/examples/Basic/BarGraph/BarGraph.ino",
+  "tags": [
+    "example"
+  ],
+  "author_id": "m5stack"
 }

@@ -5,5 +5,9 @@
   "boards": [
     "m5stack/paper-color"
   ],
-  "upstream": "https://github.com/m5stack/M5PaperColor-UserDemo/tree/884a7b7ebe1d5f1ca55c0dc4864f7708636677ea"
+  "upstream": "https://github.com/m5stack/M5PaperColor-UserDemo/tree/884a7b7ebe1d5f1ca55c0dc4864f7708636677ea",
+  "tags": [
+    "factory"
+  ],
+  "author_id": "m5stack"
 }

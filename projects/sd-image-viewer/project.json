@@ -5,5 +5,7 @@
   "boards": [
     "m5stack/paper-color"
   ],
-  "upstream": "https://github.com/3110/m5stack-image-viewer/tree/d5867307e58664dd492bac6ae6ac7b40e5d0c798"
+  "upstream": "https://github.com/3110/m5stack-image-viewer/tree/d5867307e58664dd492bac6ae6ac7b40e5d0c798",
+  "tags": [],
+  "author_id": "esphub"
 }
