@@ -5,5 +5,9 @@
   "boards": [
     "m5stack/paper-color"
   ],
-  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/microsd"
+  "upstream": "https://docs.m5stack.com/en/arduino/papercolor/microsd",
+  "tags": [
+    "example"
+  ],
+  "author_id": "m5stack"
 }

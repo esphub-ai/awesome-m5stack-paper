@@ -5,5 +5,7 @@
   "boards": [
     "m5stack/paper-color"
   ],
-  "upstream": "https://github.com/nananauno/M5PEasyTag/tree/bcef44354ad910c78c55e15124aa4fd0853947fd"
+  "upstream": "https://github.com/nananauno/M5PEasyTag/tree/bcef44354ad910c78c55e15124aa4fd0853947fd",
+  "tags": [],
+  "author_id": "esphub"
 }
