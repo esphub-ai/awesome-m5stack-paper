@@ -9,5 +9,17 @@
   "tags": [
     "factory"
   ],
-  "author_id": "m5stack"
+  "author_id": "m5stack",
+  "images": [
+    {
+      "file": "images/cover.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/photo-slideshow.png"
+    },
+    {
+      "file": "images/web-portal.png"
+    }
+  ]
 }
