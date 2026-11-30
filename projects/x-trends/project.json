@@ -1,0 +1,23 @@
+{
+  "id": "9e7317f0-f2a1-452e-8d62-32310dd105d7",
+  "name": "PaperS3 X Trends",
+  "description": "Live X (Twitter) Trends dashboard for M5Stack PaperS3 featuring Global/US/UK/CA region tabs, 8-hour rank sparklines, touch and gesture navigation, scannable QR codes to open trends on X, and a live Wi-Fi & battery status bar.",
+  "boards": [
+    "m5stack/papers3"
+  ],
+  "tags": [
+    "dashboard",
+    "social",
+    "touch"
+  ],
+  "author_id": "esphub",
+  "images": [
+    {
+      "file": "images/cover.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/detail.png"
+    }
+  ]
+}
