@@ -8,5 +8,17 @@
   "upstream": "https://github.com/m5stack/M5PaperDIY-UserDemo/tree/71748ca831af4c67b18d63822fda45d1a2a1a739",
   "tags": [
     "factory"
+  ],
+  "images": [
+    {
+      "file": "images/storage-test.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/factory-dashboard.png"
+    },
+    {
+      "file": "images/wifi-scan.png"
+    }
   ]
 }

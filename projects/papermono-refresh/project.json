@@ -9,5 +9,20 @@
   "upstream": "https://github.com/m5stack/M5PaperMono-OTP-Demo/tree/aecf81dbbea43a8a97e91c1b271f25ed6ff48a65",
   "tags": [
     "display"
+  ],
+  "images": [
+    {
+      "file": "images/four-gray.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/partial-start.png"
+    },
+    {
+      "file": "images/partial-end.png"
+    },
+    {
+      "file": "images/full-monochrome.png"
+    }
   ]
 }
