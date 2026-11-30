@@ -18,8 +18,10 @@ EspHub projects and firmware examples for the **M5Stack Paper** series (`m5stack
 | Slug | Name | Boards | EspHub Project ID |
 |---|---|---|---|
 | `factory-demo` | Paper Color Factory Demo | `m5stack/paper-color` | `d5e23373-33ae-4e17-b029-3d3476ffa7a8` |
-| `papers3-factory-demo` | PaperS3 Factory Demo | `m5stack/papers3` | `531d3aad-280c-4ad2-923d-17808650cedc` |
 | `hacker-news` | PaperS3 Hacker News | `m5stack/papers3` | `956ea203-c0aa-4fc8-a2bd-741a1e85c2d1` |
+| `paperdiy-factory` | PaperDIY Factory Demo | `m5stack/paper-diy` | `35e6f262-6b48-4c80-8994-fb1b74223594` |
+| `papermono-refresh` | PaperMono E-Paper Refresh Lab | `m5stack/papermono`, `m5stack/papermono-lite` | `7926c18c-5bdb-4c3b-8960-1daf5ae7acd7` |
+| `papers3-factory-demo` | PaperS3 Factory Demo | `m5stack/papers3` | `531d3aad-280c-4ad2-923d-17808650cedc` |
 | `x-trends` | PaperS3 X Trends | `m5stack/papers3` | `9e7317f0-f2a1-452e-8d62-32310dd105d7` |
 
 ## Local Validation & Build
