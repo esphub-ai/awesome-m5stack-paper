@@ -1,0 +1,24 @@
+{
+  "id": "35e6f262-6b48-4c80-8994-fb1b74223594",
+  "name": "PaperDIY Factory Demo",
+  "description": "M5Stack’s PaperDIY factory dashboard on e-paper: inspect the battery, scan Wi-Fi with A, test a TF card with B, and use the two-button shutdown control.",
+  "boards": [
+    "m5stack/paper-diy"
+  ],
+  "upstream": "https://github.com/m5stack/M5PaperDIY-UserDemo/tree/71748ca831af4c67b18d63822fda45d1a2a1a739",
+  "tags": [
+    "factory"
+  ],
+  "images": [
+    {
+      "file": "images/storage-test.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/factory-dashboard.png"
+    },
+    {
+      "file": "images/wifi-scan.png"
+    }
+  ]
+}

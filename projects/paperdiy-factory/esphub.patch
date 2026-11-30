@@ -1,0 +1,68 @@
+--- a/main/apps/app_wifi_scan/app_wifi_scan.cpp
++++ b/main/apps/app_wifi_scan/app_wifi_scan.cpp
+@@ -114,42 +114,8 @@
+ 
+ bool AppWifiScan::initWifi()
+ {
+-    esp_err_t error = nvs_flash_init();
+-    if (error == ESP_ERR_NVS_NO_FREE_PAGES || error == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+-        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_erase());
+-        error = nvs_flash_init();
+-    }
+-    if (error != ESP_OK) {
+-        ESP_LOGE(APP_TAG, "NVS initialization failed: %s", esp_err_to_name(error));
+-        return false;
+-    }
+-
+-    error = esp_netif_init();
+-    if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
+-        ESP_LOGE(APP_TAG, "esp_netif initialization failed: %s", esp_err_to_name(error));
+-        return false;
+-    }
+-
+-    error = esp_event_loop_create_default();
+-    if (error != ESP_OK && error != ESP_ERR_INVALID_STATE) {
+-        ESP_LOGE(APP_TAG, "Event loop initialization failed: %s", esp_err_to_name(error));
+-        return false;
+-    }
+-
+-    wifi_init_config_t wifi_config = WIFI_INIT_CONFIG_DEFAULT();
+-    error                          = esp_wifi_init(&wifi_config);
+-    if (error != ESP_OK) {
+-        ESP_LOGE(APP_TAG, "Wi-Fi initialization failed: %s", esp_err_to_name(error));
+-        return false;
+-    }
+-
+-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK || esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
+-        esp_wifi_start() != ESP_OK) {
+-        ESP_LOGE(APP_TAG, "Wi-Fi station startup failed");
+-        return false;
+-    }
+-
+-    error = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &AppWifiScan::wifiEventHandler, this,
++    // EspHub owns the default STA and Wi-Fi driver. Subscribe only to scan completion.
++    esp_err_t error = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &AppWifiScan::wifiEventHandler, this,
+                                                 &_scan_event_instance);
+     if (error != ESP_OK) {
+         ESP_LOGE(APP_TAG, "Scan event registration failed: %s", esp_err_to_name(error));
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -59,10 +59,6 @@
+         }
+     }
+ 
+-    // A blank production NVS shows the shipping logo once, records the marker,
+-    // and powers the unit off before any normal application is started.
+-    AppShutdown::handleFactoryBoot();
+-
+     // Build the complete startup frame in memory before the first panel update.
+     drawBackground();
+ 
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -25,3 +25,5 @@
+                     EMBED_FILES
+                         "assets/img_bg.png"
+                         "assets/img_logo.png")
++
++set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS app_main=paperdiy_factory_main)

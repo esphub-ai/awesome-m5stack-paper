@@ -1,0 +1,3 @@
+dependencies:
+  papermono_demo:
+    path: "${EH_PROJECT_DIR}/papermono_demo"
