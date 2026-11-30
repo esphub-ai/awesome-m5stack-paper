@@ -6,12 +6,15 @@ EspHub projects and firmware examples for the **M5Stack Paper** series (`m5stack
 
 | Board ID | Model | SoC | Flash | PSRAM | `m5_board_id` |
 |---|---|---|---|---|---|
+| `m5stack/coreink` | M5Stack CoreInk | `esp32` | 4 MB (Quad) | — | `6` |
 | `m5stack/paper-color` | M5Stack Paper Color | `esp32s3` | 16 MB (Quad) | Octal | `28` |
 | `m5stack/paper-diy` | M5Stack PaperDIY | `esp32s3` | 16 MB (Quad) | Octal | `34` |
 | `m5stack/paper-v11` | M5Stack Paper v1.1 | `esp32` | 16 MB (Quad) | Quad | `7` |
 | `m5stack/papermono` | M5Stack PaperMono | `esp32s3` | 16 MB (Quad) | Octal | `29` |
 | `m5stack/papermono-lite` | M5Stack PaperMono-Lite | `esp32s3` | 16 MB (Quad) | Octal | `29` |
 | `m5stack/papers3` | M5Stack PaperS3 | `esp32s3` | 16 MB (Quad) | Octal | `19` |
+
+CoreInk belongs in this series because its primary display is an e-paper panel.
 
 ## Projects
 
@@ -39,6 +42,7 @@ Hold the listed button while powering on the board. Keep it pressed until the ap
 
 | Board | Button |
 |---|---|
+| `m5stack/coreink` | BtnB (press the dial, GPIO 38) |
 | `m5stack/paper-color` | BtnB |
 
 For an in-app **Return to EspHub Bootloader** action, include `eh_agent.h` and call `eh_enter_bootloader()` after `eh_agent_start()` succeeds. The device restarts on success. If the call returns an error, report it in the application.
