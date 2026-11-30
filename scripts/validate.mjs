@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 export const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 export const defaultRepoUrl = "https://github.com/esphub-ai/awesome-m5stack-paper";
 export const supportedBoards = new Set([
+  "m5stack/coreink",
   "m5stack/paper-color",
   "m5stack/paper-diy",
   "m5stack/paper-v11",

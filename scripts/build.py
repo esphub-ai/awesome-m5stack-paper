@@ -33,6 +33,13 @@ CHIP_IDS = {
 }
 
 BOARDS = {
+    "m5stack/coreink": {
+        "boot_key_gpio": 38,
+        "soc": "esp32",
+        "flash_mb": 4,
+        "flash_bus": "quad",
+        "m5_board_id": 6,
+    },
     "m5stack/paper-color": {
         "boot_key_gpio": 9,
         "soc": "esp32s3",
