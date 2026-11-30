@@ -26,8 +26,14 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
 
     set(demo "${papers3_user_demo_SOURCE_DIR}/main")
     file(GLOB_RECURSE demo_sources "${demo}/apps/*.cpp" "${demo}/hal/*.cpp" "${demo}/hal/*.c")
-    file(GLOB_RECURSE mooncake_sources "${mooncake_lib_SOURCE_DIR}/src/*.cpp")
-    file(GLOB_RECURSE mooncake_log_sources "${mooncake_log_lib_SOURCE_DIR}/src/*.cpp")
+    file(GLOB_RECURSE mooncake_sources
+        "${mooncake_lib_SOURCE_DIR}/src/*.c"
+        "${mooncake_lib_SOURCE_DIR}/src/*.cc"
+        "${mooncake_lib_SOURCE_DIR}/src/*.cpp")
+    file(GLOB_RECURSE mooncake_log_sources
+        "${mooncake_log_lib_SOURCE_DIR}/src/*.c"
+        "${mooncake_log_lib_SOURCE_DIR}/src/*.cc"
+        "${mooncake_log_lib_SOURCE_DIR}/src/*.cpp")
     set(sources "${demo}/main.cpp" ${demo_sources} ${mooncake_sources} ${mooncake_log_sources})
     set_source_files_properties("${demo}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "app_main=papers3_factory_main")
     set(include_dirs
