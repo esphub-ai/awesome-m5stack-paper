@@ -12,7 +12,7 @@ index a1842ed..a0cff0e 100644
              GetHAL().display.drawPng(img_logo_start, img_logo_end - img_logo_start, 0, 0);
              GetHAL().delay(2000);
 diff --git a/main/hal/hal.cpp b/main/hal/hal.cpp
-index 8f68f7c..7afcb42 100644
+index 8f68f7c..e9b18f3 100644
 --- a/main/hal/hal.cpp
 +++ b/main/hal/hal.cpp
 @@ -8,8 +8,6 @@
@@ -73,6 +73,15 @@ index 8f68f7c..7afcb42 100644
  }
  
  void Hal::powerOff()
+@@ -155,7 +127,7 @@ void Hal::sleepAndWakeupTest()
+     mclog::tagInfo(_tag, "sleep and wakeup test");
+ 
+     M5.Rtc.clearIRQ();
+-    M5.Rtc.setAlarmIRQ(16);
++    M5.Rtc.setTimerIRQ(16 * 1000);
+     powerOff();
+ }
+ 
 @@ -295,26 +267,8 @@ static wifi_ap_record_t _ap_info[DEFAULT_SCAN_LIST_SIZE];
  
  void Hal::wifi_init()
