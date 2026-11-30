@@ -1,0 +1,3 @@
+dependencies:
+  papers3_demo:
+    path: "${EH_PROJECT_DIR}/papers3_demo"

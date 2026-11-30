@@ -1,0 +1,5 @@
+dependencies:
+  m5stack/m5unified:
+    git: https://github.com/m5stack/M5Unified.git
+    version: 96576a14247ddc935149145aa6b51943464120f1
+  m5stack/m5gfx: "==0.3.0"
