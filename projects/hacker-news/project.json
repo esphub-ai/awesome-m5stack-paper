@@ -1,0 +1,23 @@
+{
+  "id": "956ea203-c0aa-4fc8-a2bd-741a1e85c2d1",
+  "name": "PaperS3 Hacker News",
+  "description": "Touch and gesture-driven Hacker News e-paper reader for M5Stack PaperS3 with live Wi-Fi signal and battery status bar, Top/New/Show/Ask feeds, and paginated story comments.",
+  "boards": [
+    "m5stack/papers3"
+  ],
+  "tags": [
+    "reader",
+    "news",
+    "touch"
+  ],
+  "author_id": "esphub",
+  "images": [
+    {
+      "file": "images/cover.png",
+      "is_cover": true
+    },
+    {
+      "file": "images/detail.png"
+    }
+  ]
+}

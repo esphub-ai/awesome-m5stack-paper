@@ -52,6 +52,7 @@ test("repository passes full manifest and entrypoint validation", async () => {
   assert.match(sdk.tag, /^v\d+\.\d+\.\d+/);
   const expectedSlugs = [
     "factory-demo",
+    "hacker-news",
   ];
   assert.equal(projects.length, expectedSlugs.length);
   const slugs = projects.map((p) => p.slug);
@@ -67,7 +68,7 @@ test("repository passes full manifest and entrypoint validation", async () => {
     }
     assert.equal(p.repo_path, `projects/${p.slug}`);
   }
-  assert.equal(totalTargets, 1);
+  assert.equal(totalTargets, 2);
 });
 
 test("detectImageContentType checks magic headers and extensions", () => {
@@ -90,7 +91,7 @@ test("planBuilds handles initial push, code edits, metadata-only edits, shared i
   const initial = planBuilds({ allProjects: all, changedFiles: null, sha });
   assert.equal(initial.version, "a".repeat(12));
   assert.equal(initial.buildProjects.length, all.length);
-  assert.equal(initial.buildTargets.length, 1);
+  assert.equal(initial.buildTargets.length, 2);
   assert.equal(initial.publish, true);
 
   const singleEdit = planBuilds({
@@ -123,7 +124,7 @@ test("planBuilds handles initial push, code edits, metadata-only edits, shared i
     eventName: "pull_request",
     sha,
   });
-  assert.equal(sharedEdit.buildTargets.length, 1);
+  assert.equal(sharedEdit.buildTargets.length, 2);
 
   const boardFiltered = planBuilds({
     allProjects: all,
@@ -153,7 +154,7 @@ test("planBuilds handles initial push, code edits, metadata-only edits, shared i
     sha,
   });
   assert.equal(tagged.version, "1.2.3");
-  assert.equal(tagged.buildTargets.length, 1);
+  assert.equal(tagged.buildTargets.length, 2);
   assert.equal(tagged.publish, true);
 });
 
