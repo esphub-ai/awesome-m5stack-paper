@@ -3,7 +3,6 @@
 #include "driver/rtc_io.h"
 #include "eh_agent.h"
 #include "eh_agent_ext.h"
-#include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -55,12 +54,11 @@ struct Body {
 
 // GET url into body. Returns the HTTP status, or -1 on a transport or size failure.
 int http_get(const char *url, size_t limit, Body &body) {
-    static std::string agent = std::string("paper-github-trending/") + esp_app_get_description()->version;
     esp_http_client_config_t config{};
     config.url = url;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.timeout_ms = 25000;
-    config.user_agent = agent.c_str();
+    config.user_agent = "paper-github-trending/1.0.1";
     config.buffer_size = 4096;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return -1;
