@@ -143,6 +143,7 @@ extern "C" void app_main(void) {
     if (M5.getBoard() != m5::board_t::board_M5PaperColor) ESP_LOGE(tag, "unexpected board %d", int(M5.getBoard()));
 
     ESP_ERROR_CHECK(eh_agent_start());
+    ESP_ERROR_CHECK(eh_manage_wifi());
     M5.Display.setAutoDisplay(false);
     canvas.setColorDepth(16);
     canvas.setPsram(true);
