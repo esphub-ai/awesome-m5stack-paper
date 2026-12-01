@@ -26,6 +26,7 @@ CoreInk belongs in this series because its primary display is an e-paper panel.
 | `paperdiy-factory` | PaperDIY Factory Demo | `m5stack/paper-diy` | `35e6f262-6b48-4c80-8994-fb1b74223594` |
 | `papermono-refresh` | PaperMono E-Paper Refresh Lab | `m5stack/papermono`, `m5stack/papermono-lite` | `7926c18c-5bdb-4c3b-8960-1daf5ae7acd7` |
 | `papers3-factory-demo` | PaperS3 Factory Demo | `m5stack/papers3` | `531d3aad-280c-4ad2-923d-17808650cedc` |
+| `sdcard-reader` | sdcard-reader | `m5stack/papers3` | `455a7be8-fe8e-4707-8e9f-d1ab69cf8ff8` |
 | `x-trends` | PaperS3 X Trends | `m5stack/papers3` | `9e7317f0-f2a1-452e-8d62-32310dd105d7` |
 
 ## Local Validation & Build

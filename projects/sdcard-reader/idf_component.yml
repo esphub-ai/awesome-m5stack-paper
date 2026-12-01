@@ -1,0 +1,8 @@
+dependencies:
+  papers3_refresh:
+    path: "${EH_PROJECT_DIR}/../../common/components/papers3_refresh"
+  m5stack/m5gfx:
+    version: "==0.3.0"
+    require: public
+  reader_assets:
+    path: "${EH_PROJECT_DIR}/reader_assets"
