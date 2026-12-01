@@ -1,7 +1,7 @@
 {
   "id": "5e14d42a-6c9c-4e0f-8cbf-280c558da1a4",
   "name": "Paper Color GitHub Trending",
-  "description": "Shows the top eight repositories on GitHub’s daily all-language chart, with daily star gains when available. Paper Color refreshes every 24 hours or on button wake, uses dated RSS feeds if GitHub is unavailable, and retains the previous e-paper image when offline.",
+  "description": "EspHub port of e7h4n/paper-color-wplace (commit 02c353f7) for M5Stack Paper Color. Shows the top eight repositories on GitHub’s daily all-language chart, with daily star gains when available. Paper Color refreshes every 24 hours or on button wake, uses dated RSS feeds if GitHub is unavailable, and retains the previous e-paper image when offline.",
   "boards": ["m5stack/paper-color"],
   "upstream": "https://github.com/e7h4n/paper-color-wplace/tree/02c353f7a7c29e525a3dc660754776f14f3ea15b",
   "author_id": "esphub",

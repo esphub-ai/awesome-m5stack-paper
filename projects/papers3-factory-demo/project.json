@@ -1,7 +1,7 @@
 {
   "id": "531d3aad-280c-4ad2-923d-17808650cedc",
   "name": "PaperS3 Factory Demo",
-  "description": "Official M5Stack PaperS3 hardware evaluation and factory test demo with 16-level grayscale EPD check, BM8563 RTC clock and sleep-wake test, BMI270 IMU readings, MicroSD card probe, buzzer test, Wi-Fi scanner, and battery/USB monitor.",
+  "description": "EspHub port of m5stack/M5PaperS3-UserDemo (commit 39d020e9) for M5Stack PaperS3. Official M5Stack PaperS3 hardware evaluation and factory test demo with 16-level grayscale EPD check, BM8563 RTC clock and sleep-wake test, BMI270 IMU readings, MicroSD card probe, buzzer test, Wi-Fi scanner, and battery/USB monitor.",
   "boards": [
     "m5stack/papers3"
   ],

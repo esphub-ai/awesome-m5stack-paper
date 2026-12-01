@@ -1,7 +1,7 @@
 {
   "id": "d5e23373-33ae-4e17-b029-3d3476ffa7a8",
   "name": "Paper Color Factory Demo",
-  "description": "M5Stack PaperColor factory photo frame with a local gallery and EzData.",
+  "description": "EspHub port of m5stack/M5PaperColor-UserDemo (commit 884a7b7e) for M5Stack Paper Color. M5Stack PaperColor factory photo frame with a local gallery and EzData.",
   "boards": [
     "m5stack/paper-color"
   ],
