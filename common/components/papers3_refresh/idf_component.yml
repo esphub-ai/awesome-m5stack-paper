@@ -1,0 +1,5 @@
+dependencies:
+  epdiy:
+    git: https://github.com/CmST0us/epdiy.git
+    version: 258fc251abd7a330f36eb39df6ba8aff5e7f1df3
+    require: public
