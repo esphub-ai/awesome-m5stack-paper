@@ -1,7 +1,7 @@
 {
   "id": "35e6f262-6b48-4c80-8994-fb1b74223594",
   "name": "PaperDIY Factory Demo",
-  "description": "M5Stack’s PaperDIY factory dashboard on e-paper: inspect the battery, scan Wi-Fi with A, test a TF card with B, and use the two-button shutdown control.",
+  "description": "EspHub port of m5stack/M5PaperDIY-UserDemo (commit 71748ca8) for M5Stack PaperDIY. M5Stack’s PaperDIY factory dashboard on e-paper: inspect the battery, scan Wi-Fi with A, test a TF card with B, and use the two-button shutdown control.",
   "boards": [
     "m5stack/paper-diy"
   ],

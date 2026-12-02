@@ -1,7 +1,7 @@
 {
   "id": "7926c18c-5bdb-4c3b-8960-1daf5ae7acd7",
   "name": "PaperMono E-Paper Refresh Lab",
-  "description": "Touch the PaperMono or PaperMono-Lite to move a black tile by partial refresh, compare full black-and-white and four-gray refreshes, and return to a clean baseline.",
+  "description": "EspHub port of m5stack/M5PaperMono-OTP-Demo (commit aecf81db) for M5Stack PaperMono and M5Stack PaperMono-Lite. Touch the PaperMono or PaperMono-Lite to move a black tile by partial refresh, compare full black-and-white and four-gray refreshes, and return to a clean baseline.",
   "boards": [
     "m5stack/papermono",
     "m5stack/papermono-lite"
