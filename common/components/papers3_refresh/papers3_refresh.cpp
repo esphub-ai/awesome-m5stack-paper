@@ -124,7 +124,9 @@ bool refresh(Update update, Waveform waveform) {
     if (update == Update::bandsAscending) direction = PAPERS3_BAND_ORIENTATION_0;
     if (update == Update::bandsDescending) direction = PAPERS3_BAND_ORIENTATION_4;
     if (waveform == Waveform::lilygoGl16) {
-        return driveFrame(ED047TC2.default_waveform, MODE_GL16, 28, direction);
+        // This epdiy revision selects the first range whose lower bound is at
+        // least the lookup temperature. Use 27 to select range 9 (27–30 °C).
+        return driveFrame(ED047TC2.default_waveform, MODE_GL16, 27, direction);
     }
     return driveFrame(&text.waveform, MODE_GL16, 7, direction);
 }

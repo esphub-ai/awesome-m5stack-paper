@@ -1,6 +1,6 @@
 # PaperS3 waveform test
 
-A runs the reader's Balanced waveform. B runs LilyGO's 27–30 °C GL16 table, selected at a fixed lookup temperature of 28 °C. This value selects the table and does not measure panel temperature.
+A runs the reader's Balanced waveform. B runs LilyGO's 27–30 °C GL16 table, selected at a fixed lookup value of 27 °C. This value selects the table and does not measure panel temperature.
 
 Both arms use the same PaperS3, 18 MHz pixel clock, 12 bands, scan direction, input frames, and cleanup waveform. Each round cleans to white, cleans into step 00 and holds, then makes nine updates without cleaning. The order is A → B → B → A so both variants run early and late. The upper blocks alternate black and white in opposite directions. Fine strokes and text show residual outlines. The static and changing ramps show whether unchanged gray areas flash and whether changing gray areas settle evenly. The serial log records the driver duration for each update.
 
