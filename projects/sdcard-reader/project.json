@@ -1,7 +1,7 @@
 {
   "id": "455a7be8-fe8e-4707-8e9f-d1ab69cf8ff8",
   "name": "sdcard-reader",
-  "description": "Read UTF-8 text files from microSD on PaperS3 with touch navigation and grayscale Chinese typography.",
+  "description": "Read UTF-8 text files from microSD on PaperS3 with touch navigation, four-way auto-rotation, LAN remote page turns, and grayscale Chinese typography.",
   "boards": ["m5stack/papers3"],
   "tags": ["reader", "touch"],
   "author_id": "esphub"

@@ -4,6 +4,8 @@
 #include "driver/gpio.h"
 #include "papers3_refresh.h"
 #include "eh_agent.h"
+#include "orientation.h"
+#include "remote.h"
 #include "driver/sdspi_host.h"
 #include "esp_vfs_fat.h"
 #include <dirent.h>
@@ -20,7 +22,11 @@
 #include <vector>
 
 namespace {
-constexpr int width = 540, height = 960, margin = 24, row = 38;
+constexpr int margin = 24, row = 38;
+constexpr size_t framebufferBytes = 540 * 960 / 2;
+// Logical page size for the current rotation.
+int width = 540, height = 960;
+EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
 constexpr int shelfTop = 70, shelfRow = 64;
 extern const uint8_t font[] asm("_binary_glyphs_bin_start");
 sdmmc_card_t *card;
@@ -135,7 +141,7 @@ void label(const std::string &s, int x, int y) {
 }
 
 void beginPage() {
-    std::memset(paper, 0xff, width * height / 2);
+    std::memset(paper, 0xff, framebufferBytes);
 }
 
 void centered(const std::string &text, int y) {
@@ -152,33 +158,37 @@ void button(const std::string &text, int y) {
     centered(text, y+21);
 }
 
+// The error layout spans 342 px and stays centred in every rotation.
+int errorTop() { return height/2 - 146; }
+
 void errorPage(Issue which, papers3::Update update = papers3::Update::normal) {
     issue = which;
     view = View::error;
     beginPage();
-    epd_draw_rect({width/2-25, 334, 50, 55}, 0, paper);
-    centered("!", 347);
+    const int top = errorTop();
+    epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
+    centered("!", top+13);
     centered(which == Issue::card ? "无法读取 SD 卡" :
-             which == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", 426);
-    button(which == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", 508);
-    if (which == Issue::file) button("返回目录", 604);
+             which == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", top+92);
+    button(which == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", top+174);
+    if (which == Issue::file) button("返回目录", top+270);
     papers3::refresh(update);
     papers3::releasePower();
 }
 
-constexpr size_t pageRows = (height - 72 - shelfTop) / shelfRow;
+size_t pageRows() { return (height - 72 - shelfTop) / shelfRow; }
 
 void shelf(papers3::Update update = papers3::Update::normal) {
     view = View::shelf;
     beginPage();
     label(directory == "/sd" ? "TXT 目录" : "返回上级  " + directory.substr(4), margin, 20);
-    for (size_t i = 0; i < pageRows && shelfPage*pageRows+i < files.size(); ++i) {
+    for (size_t i = 0; i < pageRows() && shelfPage*pageRows()+i < files.size(); ++i) {
         int top = shelfTop+i*shelfRow;
-        label(files[shelfPage*pageRows+i], margin, top+12);
+        label(files[shelfPage*pageRows()+i], margin, top+12);
         epd_draw_hline(margin,top+shelfRow-1,width-2*margin,0xbb,paper);
     }
     if (shelfPage) label("上一页", margin, height-52);
-    if ((shelfPage+1)*pageRows < files.size()) label("下一页", width-105, height-52);
+    if ((shelfPage+1)*pageRows() < files.size()) label("下一页", width-105, height-52);
     papers3::refresh(update);
     papers3::releasePower();
 }
@@ -209,7 +219,7 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         errorPage(Issue::empty, update);
         return;
     }
-    shelfPage = std::min(requestedPage, (files.size()-1)/pageRows);
+    shelfPage = std::min(requestedPage, (files.size()-1)/pageRows());
     shelf(update);
 }
 
@@ -307,17 +317,30 @@ void goShelf() {
     scan(shelfPage, papers3::Update::clean);
 }
 
-void turn(bool forward) {
-    if ((forward && !hasNext) || (!forward && !page)) return;
+// Bands follow native panel rows. Pick the order that sweeps from the logical
+// right edge in portrait and from the top edge in landscape when turning forward.
+papers3::Update sweep(bool forward) {
+    const bool ascending = rotation == EPD_ROT_INVERTED_PORTRAIT || rotation == EPD_ROT_LANDSCAPE;
+    return forward == ascending ? papers3::Update::bandsAscending : papers3::Update::bandsDescending;
+}
+
+bool turn(bool forward) {
+    if ((forward && !hasNext) || (!forward && !page)) return false;
     if (!forward && page == basePage) {
+        // Rebuild earlier pages from the start of the file. After a rotation or a
+        // bookmark from another orientation the first known page need not start on
+        // a page boundary of the current layout, so stop at the page reaching it.
+        const long anchor = offsets.front();
+        if (anchor <= 0) { page = basePage = 0; return false; }
         std::vector<long> earlier{0};
-        while (earlier.size() <= basePage) {
+        for (;;) {
             long next = layout(earlier.back(),false);
-            if (next <= earlier.back()) { errorPage(Issue::file); return; }
+            if (next <= earlier.back()) { errorPage(Issue::file); return false; }
+            if (next >= anchor) break;
             earlier.push_back(next);
             if ((earlier.size() % 16) == 0) vTaskDelay(1);
         }
-        earlier.pop_back();
+        page = earlier.size();
         earlier.insert(earlier.end(),offsets.begin(),offsets.end());
         offsets.swap(earlier);
         basePage=0;
@@ -325,14 +348,14 @@ void turn(bool forward) {
     const size_t previousPage = page;
     if (forward) ++page; else --page;
     const bool clean = turnsSinceClean == 9;
-    const auto sweep = forward ? papers3::Update::bandsAscending : papers3::Update::bandsDescending;
-    if (render(clean ? papers3::Update::clean : sweep)) {
+    if (render(clean ? papers3::Update::clean : sweep(forward))) {
         turnsSinceClean = clean ? 0 : turnsSinceClean + 1;
         saveProgress();
-    } else {
-        page = previousPage;
-        hasNext = page-basePage+1 < offsets.size();
+        return true;
     }
+    page = previousPage;
+    hasNext = page-basePage+1 < offsets.size();
+    return false;
 }
 
 bool inButton(int x,int y,int top) {
@@ -341,8 +364,8 @@ bool inButton(int x,int y,int top) {
 
 void tap(int x,int y) {
     if (view == View::error) {
-        if (issue == Issue::file && inButton(x,y,604)) { goShelf(); return; }
-        if (!inButton(x,y,508)) return;
+        if (issue == Issue::file && inButton(x,y,errorTop()+270)) { goShelf(); return; }
+        if (!inButton(x,y,errorTop()+174)) return;
         if (issue == Issue::file) { openBook(path); return; }
         if (issue == Issue::empty && directory != "/sd") directory.resize(directory.rfind('/'));
         scan();
@@ -353,18 +376,65 @@ void tap(int x,int y) {
         scan();
     } else if (y>=height-72) {
         if (x<width/2 && shelfPage) --shelfPage;
-        if (x>=width/2 && (shelfPage+1)*pageRows<files.size()) ++shelfPage;
+        if (x>=width/2 && (shelfPage+1)*pageRows()<files.size()) ++shelfPage;
         shelf();
     } else if (y>=shelfTop) {
         size_t r=(y-shelfTop)/shelfRow;
-        size_t i=shelfPage*pageRows+r;
-        if (r>=size_t(pageRows) || i>=files.size()) return;
+        size_t i=shelfPage*pageRows()+r;
+        if (r>=size_t(pageRows()) || i>=files.size()) return;
         std::string file=directory+"/"+files[i];
         if (file.back()=='/') {
             directory=file.substr(0,file.size()-1);
             scan();
         } else openBook(file);
     }
+}
+
+void applyRotation(EpdRotation next) {
+    rotation = next;
+    epd_set_rotation(next);
+    width = epd_rotated_display_width();
+    height = epd_rotated_display_height();
+}
+
+// GT911 reports the default portrait frame. epdiy maps that frame to native
+// panel pixels as (y, 539-x); invert the current rotation from there.
+void mapTouch(int &x, int &y) {
+    const int tx = x, ty = y;
+    switch (rotation) {
+    case EPD_ROT_LANDSCAPE: x = ty; y = 539 - tx; break;
+    case EPD_ROT_PORTRAIT: x = 539 - tx; y = 959 - ty; break;
+    case EPD_ROT_INVERTED_LANDSCAPE: x = 959 - ty; y = tx; break;
+    case EPD_ROT_INVERTED_PORTRAIT: break;
+    }
+}
+
+void reorient(EpdRotation next) {
+    const size_t firstEntry = shelfPage * pageRows();
+    applyRotation(next);
+    ESP_LOGI("reader", "Rotated to %d (%dx%d)", static_cast<int>(next), width, height);
+    if (view == View::reading) {
+        // Keep the first character of the current page at the top of the new layout.
+        const long anchor = offsets[page-basePage];
+        offsets.assign(1, anchor);
+        basePage = page;
+        turnsSinceClean = 0;
+        render(papers3::Update::clean);
+    } else if (view == View::shelf) {
+        shelfPage = firstEntry / pageRows();
+        shelf(papers3::Update::clean);
+    } else {
+        errorPage(issue, papers3::Update::clean);
+    }
+}
+
+bool remoteTurn(bool forward) {
+    if (view == View::reading) return turn(forward);
+    if (view != View::shelf) return false;
+    if (forward ? (shelfPage+1)*pageRows() >= files.size() : !shelfPage) return false;
+    if (forward) ++shelfPage; else --shelfPage;
+    shelf();
+    return true;
 }
 }
 
@@ -380,6 +450,15 @@ extern "C" void app_main() {
     touchConfig.freq = 400000;
     touchPanel.config(touchConfig);
     ESP_ERROR_CHECK(touchPanel.init() ? ESP_OK : ESP_FAIL);
+    if (orientation::begin()) {
+        // Lay out the first page in the pose the reader is held in.
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            EpdRotation pose;
+            if (orientation::read(pose)) { applyRotation(pose); break; }
+        }
+    }
+    remote::begin();
     if (nvs_open("sdreader", NVS_READWRITE, &store) != ESP_OK)
         ESP_LOGW("reader", "Unable to open bookmark storage");
     scan();
@@ -388,18 +467,31 @@ extern "C" void app_main() {
     TickType_t lastContact = xTaskGetTickCount();
     bool tracking=false;
     int sx=0,sy=0,ex=0,ey=0,travel=0;
+    TickType_t lastPose = 0;
     for (;;) {
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
         lgfx::touch_point_t touch{};
         const bool pressed = touchPanel.getTouchRaw(&touch, 1) > 0;
+        int tx = touch.x, ty = touch.y;
+        if (pressed) mapTouch(tx, ty);
         const TickType_t now = xTaskGetTickCount();
         if (pressed) lastContact = now;
         else if (now - lastContact > idleTimeout) papers3::releasePower();
+        remote::Command command;
+        while (remote::receive(command)) {
+            lastContact = now;
+            remote::reply(command, remoteTurn(command.forward));
+        }
+        EpdRotation next;
+        if (!tracking && now - lastPose >= pdMS_TO_TICKS(100)) {
+            lastPose = now;
+            if (orientation::changed(rotation, next)) reorient(next);
+        }
         if (!tracking && pressed) {
-            sx=ex=touch.x; sy=ey=touch.y; travel=0; tracking=true;
+            sx=ex=tx; sy=ey=ty; travel=0; tracking=true;
         }
         if (tracking && pressed) {
-            ex=touch.x; ey=touch.y;
+            ex=tx; ey=ty;
             travel=std::max(travel,std::max(std::abs(ex-sx),std::abs(ey-sy)));
         }
         if (tracking && !pressed) {
