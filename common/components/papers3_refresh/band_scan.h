@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,7 +13,8 @@ typedef enum {
 } papers3_band_direction_t;
 
 // Set on the rendering task before the synchronous epdiy screen update.
-void papers3_set_band_direction(papers3_band_direction_t direction);
+// Paired scans start adjacent bands together.
+void papers3_set_band_scan(papers3_band_direction_t direction, bool paired);
 
 #ifdef __cplusplus
 }

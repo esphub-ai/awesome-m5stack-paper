@@ -282,7 +282,8 @@ bool render(papers3::Update update = papers3::Update::normal) {
     if (next < 0) { errorPage(Issue::file); return false; }
     hasNext = next > 0;
     if (hasNext && offsets.size() == page-basePage+1) offsets.push_back(next);
-    return papers3::refresh(update);
+    // Paired bands finish page turns sooner with the same per-pixel waveform.
+    return papers3::refresh(update, papers3::BandTiming::paired);
 }
 
 void openBook(const std::string &file) {
