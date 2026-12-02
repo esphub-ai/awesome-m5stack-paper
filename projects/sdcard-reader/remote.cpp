@@ -13,7 +13,7 @@ namespace {
 constexpr char tag[] = "remote";
 constexpr uint8_t magic[4] = {'E', 'H', 'P', 'T'};
 constexpr uint8_t version = 1;
-constexpr uint8_t pending = 0xff, ignored = 0, acted = 1, present = 2;
+constexpr uint8_t pending = 0xff, ignored = 0, acted = 1, present = 2, accepted = 3;
 constexpr TickType_t duplicateWindow = pdMS_TO_TICKS(3000);
 
 struct Result {
@@ -107,7 +107,8 @@ void listen(void *) {
         if (kind != 'N' && kind != 'P') continue;
         // Remotes retransmit until answered. Repeat the stored answer for duplicates.
         if (auto entry = find(address, sourcePort, sequence)) {
-            if (entry->status != pending) answer(sock, address, sourcePort, sequence, entry->status);
+            answer(sock, address, sourcePort, sequence,
+                   entry->status == pending ? accepted : entry->status);
             continue;
         }
         const Command command{kind == 'N', sequence, address, sourcePort};
@@ -117,6 +118,8 @@ void listen(void *) {
         }
         seen[nextSeen] = {address, sourcePort, sequence, xTaskGetTickCount(), pending, true};
         nextSeen = (nextSeen + 1) % (sizeof(seen) / sizeof(seen[0]));
+        // Tell the remote at once so a slow turn is not mistaken for a lost packet.
+        answer(sock, address, sourcePort, sequence, accepted);
         ESP_LOGI(tag, "%s page from %u.%u.%u.%u seq=%u", command.forward ? "Next" : "Previous",
                  ip[0], ip[1], ip[2], ip[3], sequence);
     }

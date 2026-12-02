@@ -6,7 +6,9 @@
 // an 8-byte UDP packet to port 47391:
 //   "EHPT", version 1, command ('N' next, 'P' previous, 'H' hello), sequence (LE16)
 // The reader answers the sender with the same header, command 'A' and one status
-// byte: 1 acted, 0 nothing to turn, 2 hello reply. Remotes retransmit until answered.
+// byte: 1 acted, 0 nothing to turn, 2 hello reply, 3 accepted. A page command is
+// answered 3 as soon as it is queued and 1 or 0 once the turn has finished, which
+// can take seconds when earlier pages are rebuilt. Remotes retransmit until answered.
 namespace remote {
 constexpr uint16_t port = 47391;
 
