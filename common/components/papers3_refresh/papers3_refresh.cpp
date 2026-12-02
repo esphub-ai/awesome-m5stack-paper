@@ -67,14 +67,15 @@ void prepareCleanReference() {
     }
 }
 
-bool driveFrame(TextWaveform &selected, int temperature, papers3_band_direction_t direction) {
+bool driveFrame(TextWaveform &selected, int temperature, papers3_band_direction_t direction,
+                BandTiming timing = BandTiming::staggered) {
     epd_hl_waveform(&state, &selected.waveform);
-    papers3_set_band_direction(direction);
+    papers3_set_band_scan(direction, timing == BandTiming::paired);
     powerOnIfNeeded();
     epd_set_lcd_pixel_clock_MHz(direction == PAPERS3_BAND_NONE ? 24 : 18);
     const auto result = epd_hl_update_screen(&state, static_cast<EpdDrawMode>(selected.mode.type),
                                              temperature);
-    papers3_set_band_direction(PAPERS3_BAND_NONE);
+    papers3_set_band_scan(PAPERS3_BAND_NONE, false);
     needsRecovery = result != EPD_DRAW_SUCCESS;
     if (needsRecovery) ESP_LOGE("papers3_refresh", "EPD update failed: 0x%x", static_cast<unsigned>(result));
     return !needsRecovery;
@@ -105,7 +106,7 @@ void releasePower() {
     }
 }
 
-bool refresh(Update update) {
+bool refresh(Update update, BandTiming timing) {
     if (needsRecovery) {
         for (int i = 0; i < framebufferBytes; ++i) state.back_fb[i] = ~state.front_fb[i];
         // Rebase displays the target frame. A requested clean still runs after a successful rebase.
@@ -119,6 +120,6 @@ bool refresh(Update update) {
     papers3_band_direction_t direction = PAPERS3_BAND_NONE;
     if (update == Update::bandsAscending) direction = PAPERS3_BAND_ORIENTATION_0;
     if (update == Update::bandsDescending) direction = PAPERS3_BAND_ORIENTATION_4;
-    return driveFrame(text, 7, direction);
+    return driveFrame(text, 7, direction, timing);
 }
 } // namespace papers3
