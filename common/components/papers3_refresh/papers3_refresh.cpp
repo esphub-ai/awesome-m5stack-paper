@@ -1,5 +1,6 @@
 #include "papers3_refresh.h"
 #include "band_scan.h"
+#include <cstring>
 #include "epdiy.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
@@ -28,6 +29,27 @@ struct TextWaveform {
 };
 
 TextWaveform text(MODE_GL16, 38, balanced);
+
+const EpdWaveform *withoutExtraWhite() {
+    constexpr int bytesPerPhase = 64;
+    constexpr int targetWhite = 15;
+    constexpr int phaseIndex = 35;
+    static uint8_t data[38 * bytesPerPhase];
+    static const TextWaveform table(MODE_GL16, 38, data);
+    static const bool prepared = [] {
+        std::memcpy(data, balanced, sizeof(data));
+        // Phase 36 adds a white pulse for every transition to white.
+        // Preserve the white-to-white entry and all other target shades.
+        for (int previous = 0; previous < targetWhite; ++previous) {
+            const int byte = phaseIndex * bytesPerPhase + targetWhite * 4 + previous / 4;
+            const int shift = 6 - 2 * (previous % 4);
+            data[byte] &= ~(3 << shift);
+        }
+        return true;
+    }();
+    (void)prepared;
+    return &table.waveform;
+}
 TextWaveform clean(MODE_GL16, 38, blackClean);
 TextWaveform recovery(MODE_GC16, 44, history);
 EpdiyHighlevelState state;
@@ -68,13 +90,13 @@ void prepareCleanReference() {
 }
 
 bool driveFrame(const EpdWaveform *waveform, EpdDrawMode mode, int temperature,
-                papers3_band_direction_t direction) {
+                papers3_band_direction_t direction, BandTiming timing = BandTiming::staggered) {
     epd_hl_waveform(&state, waveform);
-    papers3_set_band_direction(direction);
+    papers3_set_band_scan(direction, timing == BandTiming::paired);
     powerOnIfNeeded();
     epd_set_lcd_pixel_clock_MHz(direction == PAPERS3_BAND_NONE ? 24 : 18);
     const auto result = epd_hl_update_screen(&state, mode, temperature);
-    papers3_set_band_direction(PAPERS3_BAND_NONE);
+    papers3_set_band_scan(PAPERS3_BAND_NONE, false);
     needsRecovery = result != EPD_DRAW_SUCCESS;
     if (needsRecovery) ESP_LOGE("papers3_refresh", "EPD update failed: 0x%x", static_cast<unsigned>(result));
     return !needsRecovery;
@@ -109,7 +131,7 @@ bool refresh(Update update) {
     return refresh(update, Waveform::balanced);
 }
 
-bool refresh(Update update, Waveform waveform) {
+bool refresh(Update update, Waveform waveform, BandTiming timing) {
     if (needsRecovery) {
         for (int i = 0; i < framebufferBytes; ++i) state.back_fb[i] = ~state.front_fb[i];
         // Rebase displays the target frame. A requested clean still runs after a successful rebase.
@@ -126,8 +148,10 @@ bool refresh(Update update, Waveform waveform) {
     if (waveform == Waveform::lilygoGl16) {
         // This epdiy revision selects the first range whose lower bound is at
         // least the lookup temperature. Use 27 to select range 9 (27–30 °C).
-        return driveFrame(ED047TC2.default_waveform, MODE_GL16, 27, direction);
+        return driveFrame(ED047TC2.default_waveform, MODE_GL16, 27, direction, timing);
     }
-    return driveFrame(&text.waveform, MODE_GL16, 7, direction);
+    const auto *selected = waveform == Waveform::balancedWithoutExtraWhite
+        ? withoutExtraWhite() : &text.waveform;
+    return driveFrame(selected, MODE_GL16, 7, direction, timing);
 }
 } // namespace papers3

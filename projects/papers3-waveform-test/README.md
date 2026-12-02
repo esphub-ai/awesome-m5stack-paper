@@ -1,14 +1,19 @@
 # PaperS3 waveform test
 
-A runs the reader's Balanced waveform. B runs LilyGO's 27–30 °C GL16 table, selected at a fixed lookup value of 27 °C. This value selects the table and does not measure panel temperature.
+| Code | Phase 36 extra white pulse | 12-band scan |
+| --- | --- | --- |
+| A | On | One band starts per scan, 49 scans |
+| C | Off | One band starts per scan, 49 scans |
+| D | On | Two adjacent bands start together, 43 scans |
+| E | Off | Two adjacent bands start together, 43 scans |
 
-Both arms use the same PaperS3, 18 MHz pixel clock, 12 bands, scan direction, input frames, and cleanup waveform. Each round cleans to white, cleans into step 00 and holds, then makes nine updates without cleaning. The order is A → B → B → A so both variants run early and late. The upper blocks alternate black and white in opposite directions. Fine strokes and text show residual outlines. The static and changing ramps show whether unchanged gray areas flash and whether changing gray areas settle evenly. The serial log records the driver duration for each update.
+The test runs A → C → D → E → E → D → C → A. All strategies use the same 18 MHz clock, images and scan direction. Each round clears the screen, draws the same initial pattern, then performs nine updates without cleaning. The serial log records the driver duration for each update.
 
 ## Record the run
 
-1. Install the private test project on a PaperS3. Let the panel reach a stable room temperature.
-2. Mount the camera and keep the panel fully in frame. Use 120 fps if available, or 60 fps. Lock exposure, focus and white balance. Keep the light steady and out of the panel's reflections.
-3. Start an original video recording at the test's start screen. Tap once and take your hand out of frame. Let all four rounds run until COMPLETE. Keep recording for two more seconds.
-4. Share the original video, with its frame rate and approximate ambient temperature if known. If the screen says DISPLAY ERROR, keep that recording and run again.
+1. Fix the camera with the full screen in frame. Use 120 fps or 60 fps and lock exposure, focus and white balance.
+2. Start recording at the start screen, tap once and move your hand away.
+3. Keep recording until two seconds after COMPLETE. Expect roughly three minutes.
+4. Send the original recording. Include approximate ambient temperature if known.
 
-For each matching step, count from the first visible change to the last visible change. Compare transient brightness in the static gray ramp and settled brightness in the blocks. Use the white block that just lost its black fill, the shifted strokes, and the text lines to compare ghosting at the same time after each refresh. Exclude the clean transitions between rounds.
+Compare A with C and D with E for the white pulse. Compare A with D and C with E for scan timing. Check the block that just turned white and the previous text strokes for residue, the static grayscale ramp for flicker, and the full active image for onset and settling times.

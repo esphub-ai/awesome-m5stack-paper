@@ -14,10 +14,18 @@ constexpr int width = 540;
 constexpr int height = 960;
 constexpr int steps = 9;
 constexpr char tag[] = "waveform_test";
-constexpr papers3::Waveform order[] = {
-    papers3::Waveform::balanced, papers3::Waveform::lilygoGl16,
-    papers3::Waveform::lilygoGl16, papers3::Waveform::balanced,
+struct Strategy {
+    char id;
+    papers3::Waveform waveform;
+    papers3::BandTiming timing;
 };
+constexpr Strategy baseline{'A', papers3::Waveform::balanced, papers3::BandTiming::staggered};
+constexpr Strategy whitePulse{'C', papers3::Waveform::balancedWithoutExtraWhite, papers3::BandTiming::staggered};
+constexpr Strategy pairedBands{'D', papers3::Waveform::balanced, papers3::BandTiming::paired};
+constexpr Strategy combined{'E', papers3::Waveform::balancedWithoutExtraWhite, papers3::BandTiming::paired};
+constexpr Strategy order[] = {baseline, whitePulse, pairedBands, combined,
+                              combined, pairedBands, whitePulse, baseline};
+constexpr int rounds = sizeof(order) / sizeof(order[0]);
 extern const uint8_t font[] asm("_binary_glyphs_bin_start");
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
@@ -63,11 +71,10 @@ void label(int x, int y, const char *text) {
     }
 }
 
-void frame(int round, int step, bool balanced) {
+void frame(int round, int step, char strategy) {
     white();
     char header[32];
-    std::snprintf(header, sizeof(header), "ROUND %d/4  %s   %02d/09", round,
-                  balanced ? "A" : "B", step);
+    std::snprintf(header, sizeof(header), "ROUND %d/%d  %c   %02d/09", round, rounds, strategy, step);
     label(24, 24, header);
 
     const bool odd = step % 2;
@@ -97,20 +104,19 @@ void waitForTap() {
 }
 
 bool runComparison() {
-    for (int round = 1; round <= 4; ++round) {
-        const auto waveform = order[round - 1];
-        const bool balanced = waveform == papers3::Waveform::balanced;
+    for (int round = 1; round <= rounds; ++round) {
+        const auto strategy = order[round - 1];
         white();
         if (!papers3::refresh(papers3::Update::clean)) return false;
-        frame(round, 0, balanced);
+        frame(round, 0, strategy.id);
         if (!papers3::refresh(papers3::Update::clean)) return false;
         pause(3000);
         for (int step = 1; step <= steps; ++step) {
-            frame(round, step, balanced);
+            frame(round, step, strategy.id);
             const int64_t start = esp_timer_get_time();
-            if (!papers3::refresh(papers3::Update::bandsAscending, waveform)) return false;
+            if (!papers3::refresh(papers3::Update::bandsAscending, strategy.waveform, strategy.timing)) return false;
             ESP_LOGI(tag, "round=%d waveform=%c step=%d duration_us=%lld", round,
-                     balanced ? 'A' : 'B', step, static_cast<long long>(esp_timer_get_time() - start));
+                     strategy.id, step, static_cast<long long>(esp_timer_get_time() - start));
             pause(step == steps ? 3000 : 1300);
         }
     }
@@ -134,8 +140,10 @@ extern "C" void app_main() {
     white();
     label(24, 90, "PaperS3 Waveform Test");
     label(24, 158, "A  Balanced");
-    label(24, 198, "B  LilyGO GL16");
-    label(24, 290, "Start recording, then tap.");
+    label(24, 198, "C  No extra white pulse");
+    label(24, 238, "D  Paired bands");
+    label(24, 278, "E  Both changes");
+    label(24, 370, "Start recording, then tap.");
     if (!papers3::refresh(papers3::Update::clean)) ESP_LOGE(tag, "Start screen failed");
     for (;;) {
         papers3::releasePower();
