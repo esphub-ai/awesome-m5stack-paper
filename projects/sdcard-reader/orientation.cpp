@@ -21,8 +21,14 @@ int votes;
 
 // Map the measured up vector to an epdiy rotation. The reader's default
 // portrait frame has x to the right and y down.
+//
+// M5Unified does not remap the PaperS3 BMI270, and the chip sits a quarter turn
+// from the screen: accelerometer +x points up the default portrait page and +y
+// points to its right. Readers that rotate M5GFX by this IMU agree: +x selects
+// M5GFX rotation 0, which is epdiy's inverted portrait, and +y selects rotation 1,
+// which is epdiy's landscape.
 bool classify(float ax, float ay, EpdRotation &pose) {
-    const float upX = ax, upY = ay;
+    const float upX = ay, upY = -ax;
     const float horizontal = std::fabs(upX), vertical = std::fabs(upY);
     if (std::max(horizontal, vertical) < minimumTilt) return false;
     if (vertical >= horizontal) {
