@@ -67,13 +67,13 @@ void prepareCleanReference() {
     }
 }
 
-bool driveFrame(TextWaveform &selected, int temperature, papers3_band_direction_t direction) {
-    epd_hl_waveform(&state, &selected.waveform);
+bool driveFrame(const EpdWaveform *waveform, EpdDrawMode mode, int temperature,
+                papers3_band_direction_t direction) {
+    epd_hl_waveform(&state, waveform);
     papers3_set_band_direction(direction);
     powerOnIfNeeded();
     epd_set_lcd_pixel_clock_MHz(direction == PAPERS3_BAND_NONE ? 24 : 18);
-    const auto result = epd_hl_update_screen(&state, static_cast<EpdDrawMode>(selected.mode.type),
-                                             temperature);
+    const auto result = epd_hl_update_screen(&state, mode, temperature);
     papers3_set_band_direction(PAPERS3_BAND_NONE);
     needsRecovery = result != EPD_DRAW_SUCCESS;
     if (needsRecovery) ESP_LOGE("papers3_refresh", "EPD update failed: 0x%x", static_cast<unsigned>(result));
@@ -106,19 +106,26 @@ void releasePower() {
 }
 
 bool refresh(Update update) {
+    return refresh(update, Waveform::balanced);
+}
+
+bool refresh(Update update, Waveform waveform) {
     if (needsRecovery) {
         for (int i = 0; i < framebufferBytes; ++i) state.back_fb[i] = ~state.front_fb[i];
         // Rebase displays the target frame. A requested clean still runs after a successful rebase.
-        const bool restored = driveFrame(recovery, 17, PAPERS3_BAND_NONE);
+        const bool restored = driveFrame(&recovery.waveform, MODE_GC16, 17, PAPERS3_BAND_NONE);
         if (!restored || update != Update::clean) return restored;
     }
     if (update == Update::clean) {
         prepareCleanReference();
-        return driveFrame(clean, 14, PAPERS3_BAND_NONE);
+        return driveFrame(&clean.waveform, MODE_GL16, 14, PAPERS3_BAND_NONE);
     }
     papers3_band_direction_t direction = PAPERS3_BAND_NONE;
     if (update == Update::bandsAscending) direction = PAPERS3_BAND_ORIENTATION_0;
     if (update == Update::bandsDescending) direction = PAPERS3_BAND_ORIENTATION_4;
-    return driveFrame(text, 7, direction);
+    if (waveform == Waveform::lilygoGl16) {
+        return driveFrame(ED047TC2.default_waveform, MODE_GL16, 28, direction);
+    }
+    return driveFrame(&text.waveform, MODE_GL16, 7, direction);
 }
 } // namespace papers3

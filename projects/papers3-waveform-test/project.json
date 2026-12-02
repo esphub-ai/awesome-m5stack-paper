@@ -1,0 +1,8 @@
+{
+  "id": "c3aed93a-5350-4862-9a7f-ae0e0ca92565",
+  "name": "papers3-waveform-test",
+  "description": "Compare Balanced and LilyGO GL16 on the same PaperS3 with a repeatable, camera-ready test sequence.",
+  "boards": ["m5stack/papers3"],
+  "tags": ["display", "test"],
+  "author_id": "esphub"
+}
