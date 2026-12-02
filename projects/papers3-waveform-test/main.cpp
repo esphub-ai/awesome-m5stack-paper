@@ -84,7 +84,10 @@ void frame(int round, int step, bool balanced) {
         box(30 + gray * 32, 721, 30, 53, gray);
         box(30 + gray * 32, 799, 30, 53, odd ? 14 - gray : gray);
     }
-    box(24, 904, 492, 2, 0);
+    // Toggle edge marks so the driver scans the static ramp even when its
+    // pixels are unchanged. Its dirty-row and dirty-column masks are separate.
+    box(4, 721, 4, 53, odd ? 0 : 15);
+    box(30, 904, 478, 4, odd ? 0 : 15);
 }
 
 void waitForTap() {
