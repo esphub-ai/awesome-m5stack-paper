@@ -37,6 +37,7 @@ EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
 constexpr int shelfFooterH = 56;
 constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
 extern const uint8_t embeddedFont[] asm("_binary_glyphs_bin_start");
+extern const uint8_t uiAsciiFont[] asm("_binary_ui_ascii_bin_start");
 uint8_t *customFont;
 const uint8_t *activeFont = embeddedFont;
 sdmmc_card_t *card;
@@ -107,20 +108,29 @@ bool mountCard() {
 }
 
 // Each sorted record holds a BMP code point, advance, and a packed 24x30 glyph.
-const uint8_t *glyph(unsigned code) {
+const uint8_t *lookupGlyph(const uint8_t *table, unsigned code) {
     constexpr size_t stride = 363;
-    unsigned count = activeFont[0] | (activeFont[1] << 8);
-    const uint8_t *base = activeFont + 4;
+    const unsigned count = table[0] | (table[1] << 8);
+    const uint8_t *base = table + 4;
     unsigned lo = 0, hi = count;
     while (lo < hi) {
-        unsigned mid = lo + (hi - lo) / 2;
-        auto p = base + mid * stride;
+        const unsigned mid = lo + (hi - lo) / 2;
+        const auto p = base + mid * stride;
         if ((p[0] | (unsigned(p[1]) << 8)) < code) lo = mid + 1;
         else hi = mid;
     }
-    auto p = base + lo * stride;
+    const auto p = base + lo * stride;
     if (lo < count && (p[0] | (unsigned(p[1]) << 8)) == code) return p;
-    return glyph(0x25a1);
+    return nullptr;
+}
+
+const uint8_t *glyph(unsigned code, bool ui = false) {
+    if (ui && code >= 32 && code < 127) {
+        if (const uint8_t *g = lookupGlyph(uiAsciiFont, code)) return g;
+    }
+    if (const uint8_t *g = lookupGlyph(activeFont, code)) return g;
+    const uint8_t *fallback = lookupGlyph(activeFont, 0x25a1);
+    return fallback ? fallback : activeFont + 4;
 }
 
 template<class Read, class Undo>
@@ -224,7 +234,7 @@ int measureText(const std::string &text) {
     size_t at = 0;
     while (at < text.size())
         w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-                            [&](int) { --at; }))[2];
+                            [&](int) { --at; }), true)[2];
     return w;
 }
 
@@ -232,7 +242,7 @@ void label(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
         auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
-                                [&](int) { --at; }));
+                                [&](int) { --at; }), true);
         if (x + g[2] > width - margin) break;
         drawGlyph(x, y, g);
         x += g[2];
@@ -243,7 +253,7 @@ void drawTextUnclipped(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
         auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
-                                [&](int) { --at; }));
+                                [&](int) { --at; }), true);
         if (x + g[2] > width) break;
         drawGlyph(x, y, g);
         x += g[2];
@@ -299,7 +309,7 @@ std::string truncateText(const std::string &text, int maxWidth) {
         const size_t before = at;
         const int adv = glyph(readChar(
             [&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-            [&](int) { --at; }))[2];
+            [&](int) { --at; }), true)[2];
         if (used + adv + dotsW > maxWidth) {
             cut = before;
             break;
@@ -376,7 +386,7 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
     const int coverX = cx + (cellW - coverW) / 2;
     const int coverY = cy + (availH - coverH) / 2;
 
-    const uint8_t *bigGlyph = glyph(firstCoverCodepoint(title));
+    const uint8_t *bigGlyph = glyph(firstCoverCodepoint(title), true);
     const int scalePct = landscape ? 240 : 300;
 
     if (isDir) {
@@ -426,14 +436,30 @@ void drawShelfContent(const status::Snapshot &snap) {
         const int cy = g.top + r * (g.cellH + g.rowGap);
         drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i].name);
     }
-    if (shelfPage) label("上一页", margin, height - 42);
-    if ((shelfPage + 1) * perPage < files.size()) label("下一页", width - 105, height - 42);
+    const size_t totalPages = (files.size() + perPage - 1) / perPage;
+    if (totalPages > 1) {
+        const int dotY = height - shelfFooterH / 2;
+        if (totalPages <= 9) {
+            constexpr int spacing = 18;
+            const int startX = (width - static_cast<int>(totalPages - 1) * spacing) / 2;
+            for (size_t p = 0; p < totalPages; ++p) {
+                const int dx = startX + static_cast<int>(p) * spacing;
+                if (p == shelfPage) epd_fill_circle(dx, dotY, 4, 0x10, paper);
+                else epd_draw_circle(dx, dotY, 4, 0x70, paper);
+            }
+        } else {
+            char pageBuf[24];
+            std::snprintf(pageBuf, sizeof(pageBuf), "%u / %u",
+                          static_cast<unsigned>(shelfPage + 1), static_cast<unsigned>(totalPages));
+            centered(pageBuf, height - 42);
+        }
+    }
 }
 
 void shelf(papers3::Update update = papers3::Update::normal) {
     view = View::shelf;
     drawShelfContent(status::read());
-    papers3::refresh(update);
+    papers3::refresh(update, papers3::BandTiming::paired);
     papers3::releasePower();
 }
 
@@ -683,6 +709,14 @@ papers3::Update sweep(bool forward) {
     return forward == ascending ? papers3::Update::bandsAscending : papers3::Update::bandsDescending;
 }
 
+bool turnShelf(bool forward) {
+    const size_t perPage = pageItems();
+    if (forward ? (shelfPage + 1) * perPage >= files.size() : !shelfPage) return false;
+    if (forward) ++shelfPage; else --shelfPage;
+    shelf(sweep(forward));
+    return true;
+}
+
 bool turn(bool forward) {
     if ((forward && !hasNext) || (!forward && !page)) return false;
     if (!forward && page == basePage) {
@@ -743,13 +777,7 @@ void tap(int x,int y) {
             directory.resize(directory.rfind('/'));
             scan();
         } else if (y >= height - shelfFooterH) {
-            const size_t perPage = pageItems();
-            if (x < width / 2) {
-                if (shelfPage) { --shelfPage; shelf(); }
-            } else if ((shelfPage + 1) * perPage < files.size()) {
-                ++shelfPage;
-                shelf();
-            }
+            if (files.size() > pageItems()) turnShelf(x >= width / 2);
         } else if (y >= g.top) {
             const int stepX = g.cellW + g.colGap;
             const int stepY = g.cellH + g.rowGap;
@@ -857,10 +885,7 @@ bool remoteTurn(bool forward) {
     if (overlay != panel::Overlay::none) return false;
     if (view == View::reading) return turn(forward);
     if (view != View::shelf) return false;
-    if (forward ? (shelfPage+1)*pageItems() >= files.size() : !shelfPage) return false;
-    if (forward) ++shelfPage; else --shelfPage;
-    shelf();
-    return true;
+    return turnShelf(forward);
 }
 
 void enterSleep() {
@@ -1068,6 +1093,10 @@ extern "C" void app_main() {
                 present(papers3::Update::normal, true);
             } else if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
                 goShelf();
+            } else if (view == View::shelf && std::abs(ex - sx) >= 54 &&
+                       std::abs(ex - sx) > std::abs(ey - sy)) {
+                // Swipe left for next shelf page, swipe right for previous shelf page.
+                turnShelf(ex < sx);
             } else if (travel <= 20) {
                 tap(ex, ey);
                 if (touchSampled()) ignoreTouchRelease = true;
