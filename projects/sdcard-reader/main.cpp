@@ -144,7 +144,30 @@ void drawGlyph(int x, int y, const uint8_t *g, bool reading = false) {
     }
 }
 
-// Draw a 24x30 glyph scaled smoothly (bilinear) and centered inside a box.
+float cubic1d(float p0, float p1, float p2, float p3, float t) {
+    const float a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
+    const float b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
+    const float c = -0.5f * p0 + 0.5f * p2;
+    return ((a * t + b) * t + c) * t + p1;
+}
+
+float sampleGlyphBicubic(const uint8_t *g, float fx, float fy) {
+    const int ix = static_cast<int>(std::floor(fx));
+    const int iy = static_cast<int>(std::floor(fy));
+    const float tx = fx - ix;
+    const float ty = fy - iy;
+    float rows[4];
+    for (int j = 0; j < 4; ++j) {
+        const int y = iy - 1 + j;
+        rows[j] = cubic1d(static_cast<float>(glyphSample(g, ix - 1, y)),
+                          static_cast<float>(glyphSample(g, ix, y)),
+                          static_cast<float>(glyphSample(g, ix + 1, y)),
+                          static_cast<float>(glyphSample(g, ix + 2, y)), tx);
+    }
+    return cubic1d(rows[0], rows[1], rows[2], rows[3], ty);
+}
+
+// Draw a 24x30 glyph scaled with Catmull-Rom bicubic + smoothstep edge sharpening.
 void drawScaledGlyphCentered(int boxX, int boxY, int boxW, int boxH,
                              const uint8_t *g, int scalePct) {
     int minX = 24, maxX = -1, minY = 30, maxY = -1;
@@ -167,22 +190,15 @@ void drawScaledGlyphCentered(int boxX, int boxY, int boxW, int boxH,
     const int ox = boxX + (boxW - dstW) / 2;
     const int oy = boxY + (boxH - dstH) / 2;
 
+    constexpr float edgeLo = 5.2f, edgeHi = 9.8f;
     for (int dy = 0; dy < dstH; ++dy) {
         const float fy = minY + ((dy + 0.5f) * 100.0f) / scalePct - 0.5f;
-        const int y0 = static_cast<int>(std::floor(fy));
-        const float wy = fy - y0;
         for (int dx = 0; dx < dstW; ++dx) {
             const float fx = minX + ((dx + 0.5f) * 100.0f) / scalePct - 0.5f;
-            const int x0 = static_cast<int>(std::floor(fx));
-            const float wx = fx - x0;
-            const float v00 = static_cast<float>(glyphSample(g, x0, y0));
-            const float v10 = static_cast<float>(glyphSample(g, x0 + 1, y0));
-            const float v01 = static_cast<float>(glyphSample(g, x0, y0 + 1));
-            const float v11 = static_cast<float>(glyphSample(g, x0 + 1, y0 + 1));
-            const float v = (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) +
-                            (v01 * (1.0f - wx) + v11 * wx) * wy;
-            int level = static_cast<int>(std::lround(v));
-            if (level < 0) level = 0;
+            const float raw = sampleGlyphBicubic(g, fx, fy);
+            const float t = std::clamp((raw - edgeLo) / (edgeHi - edgeLo), 0.0f, 1.0f);
+            const float sharp = t * t * (3.0f - 2.0f * t) * 15.0f;
+            const int level = std::clamp(static_cast<int>(std::lround(sharp)), 0, 15);
             if (level < 15) epd_draw_pixel(ox + dx, oy + dy, static_cast<uint8_t>(level << 4), paper);
         }
     }
