@@ -4,9 +4,16 @@
 #include "driver/gpio.h"
 #include "papers3_refresh.h"
 #include "eh_agent.h"
+#include "fast_test.h"
 #include "orientation.h"
+#include "panel.h"
 #include "remote.h"
+#include "screensaver.h"
+#include "status.h"
+#include "storage.h"
 #include "driver/sdspi_host.h"
+#include "esp_heap_caps.h"
+#include "esp_sleep.h"
 #include "esp_vfs_fat.h"
 #include <dirent.h>
 #include <cmath>
@@ -27,17 +34,29 @@ constexpr size_t framebufferBytes = 540 * 960 / 2;
 // Logical page size for the current rotation.
 int width = 540, height = 960;
 EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
-constexpr int shelfTop = 70, shelfRow = 64;
-extern const uint8_t font[] asm("_binary_glyphs_bin_start");
+constexpr int shelfFooterH = 56;
+constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
+extern const uint8_t embeddedFont[] asm("_binary_glyphs_bin_start");
+extern const uint8_t uiAsciiFont[] asm("_binary_ui_ascii_bin_start");
+uint8_t *customFont;
+const uint8_t *activeFont = embeddedFont;
 sdmmc_card_t *card;
 bool busReady;
 FILE *book;
-std::vector<std::string> files;
-enum class View { shelf, reading, error };
+struct ShelfEntry {
+    std::string name;
+    bool isDir;
+    int64_t lastRead;
+    uint64_t readSeq;
+};
+std::vector<ShelfEntry> files;
+enum class View { shelf, reading, error, fastTest };
 enum class Issue { card, empty, file };
 View view = View::shelf;
+View returnView = View::shelf;
 Issue issue;
-std::string directory = "/sd", path;
+panel::Overlay overlay = panel::Overlay::none;
+std::string directory = storage::booksDir, path;
 struct LegacyProgress {
     char path[1024];
     uint32_t page;
@@ -49,14 +68,15 @@ struct Bookmark {
     long offset;
     int64_t size, modified;
 };
-char bookmarkKey[16];
+fast_test::Result fastResult{};
 struct stat fileInfo{};
 nvs_handle_t store;
 size_t basePage;
 size_t shelfPage, page;
 std::vector<long> offsets;
 bool hasNext;
-unsigned turnsSinceClean;
+bool sleeping;
+bool rotationLocked;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
 
@@ -77,25 +97,40 @@ bool mountCard() {
     slot.host_id = port;
     slot.gpio_cs = GPIO_NUM_47;
     esp_vfs_fat_sdmmc_mount_config_t config{};
-    config.max_files = 4;
-    return esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) == ESP_OK;
+    config.max_files = 8;
+    if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
+    storage::ensureDirectories();
+    if (!customFont) {
+        customFont = storage::loadCustomFont();
+        if (customFont) activeFont = customFont;
+    }
+    return true;
 }
 
 // Each sorted record holds a BMP code point, advance, and a packed 24x30 glyph.
-const uint8_t *glyph(unsigned code) {
+const uint8_t *lookupGlyph(const uint8_t *table, unsigned code) {
     constexpr size_t stride = 363;
-    unsigned count = font[0] | (font[1] << 8);
-    const uint8_t *base = font + 4;
+    const unsigned count = table[0] | (table[1] << 8);
+    const uint8_t *base = table + 4;
     unsigned lo = 0, hi = count;
     while (lo < hi) {
-        unsigned mid = lo + (hi - lo) / 2;
-        auto p = base + mid * stride;
+        const unsigned mid = lo + (hi - lo) / 2;
+        const auto p = base + mid * stride;
         if ((p[0] | (unsigned(p[1]) << 8)) < code) lo = mid + 1;
         else hi = mid;
     }
-    auto p = base + lo * stride;
+    const auto p = base + lo * stride;
     if (lo < count && (p[0] | (unsigned(p[1]) << 8)) == code) return p;
-    return glyph(0x25a1);
+    return nullptr;
+}
+
+const uint8_t *glyph(unsigned code, bool ui = false) {
+    if (ui && code >= 32 && code < 127) {
+        if (const uint8_t *g = lookupGlyph(uiAsciiFont, code)) return g;
+    }
+    if (const uint8_t *g = lookupGlyph(activeFont, code)) return g;
+    const uint8_t *fallback = lookupGlyph(activeFont, 0x25a1);
+    return fallback ? fallback : activeFont + 4;
 }
 
 template<class Read, class Undo>
@@ -117,11 +152,16 @@ int readChar(Read read, Undo undo) {
     return code;
 }
 
+unsigned glyphSample(const uint8_t *g, int x, int y) {
+    if (x < 0 || x >= 24 || y < 0 || y >= 30) return 15;
+    const unsigned packed = g[3 + y * 12 + x / 2];
+    return (x & 1) ? (packed & 15) : (packed >> 4);
+}
+
 void drawGlyph(int x, int y, const uint8_t *g, bool reading = false) {
     for (int j = 0; j < 30; ++j) {
         for (int i = 0; i < 24; ++i) {
-            unsigned packed = g[3 + j * 12 + i / 2];
-            unsigned level = (i & 1) ? packed & 15 : packed >> 4;
+            unsigned level = glyphSample(g, i, j);
             constexpr uint8_t normalGray[] = {0,0,1,2,3,4,5,6,7,8,9,9,15,15,15,15};
             if (reading) level = normalGray[level];
             if (level < 15) epd_draw_pixel(x+i, y+j, level << 4, paper);
@@ -129,28 +169,106 @@ void drawGlyph(int x, int y, const uint8_t *g, bool reading = false) {
     }
 }
 
+float cubic1d(float p0, float p1, float p2, float p3, float t) {
+    const float a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
+    const float b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
+    const float c = -0.5f * p0 + 0.5f * p2;
+    return ((a * t + b) * t + c) * t + p1;
+}
+
+float sampleGlyphBicubic(const uint8_t *g, float fx, float fy) {
+    const int ix = static_cast<int>(std::floor(fx));
+    const int iy = static_cast<int>(std::floor(fy));
+    const float tx = fx - ix;
+    const float ty = fy - iy;
+    float rows[4];
+    for (int j = 0; j < 4; ++j) {
+        const int y = iy - 1 + j;
+        rows[j] = cubic1d(static_cast<float>(glyphSample(g, ix - 1, y)),
+                          static_cast<float>(glyphSample(g, ix, y)),
+                          static_cast<float>(glyphSample(g, ix + 1, y)),
+                          static_cast<float>(glyphSample(g, ix + 2, y)), tx);
+    }
+    return cubic1d(rows[0], rows[1], rows[2], rows[3], ty);
+}
+
+// Draw a 24x30 glyph scaled with Catmull-Rom bicubic + smoothstep edge sharpening.
+void drawScaledGlyphCentered(int boxX, int boxY, int boxW, int boxH,
+                             const uint8_t *g, int scalePct) {
+    int minX = 24, maxX = -1, minY = 30, maxY = -1;
+    for (int j = 0; j < 30; ++j) {
+        for (int i = 0; i < 24; ++i) {
+            if (glyphSample(g, i, j) < 14) {
+                minX = std::min(minX, i);
+                maxX = std::max(maxX, i);
+                minY = std::min(minY, j);
+                maxY = std::max(maxY, j);
+            }
+        }
+    }
+    if (maxX < minX) return;
+
+    const int srcW = maxX - minX + 1;
+    const int srcH = maxY - minY + 1;
+    const int dstW = std::max(1, (srcW * scalePct) / 100);
+    const int dstH = std::max(1, (srcH * scalePct) / 100);
+    const int ox = boxX + (boxW - dstW) / 2;
+    const int oy = boxY + (boxH - dstH) / 2;
+
+    constexpr float edgeLo = 5.2f, edgeHi = 9.8f;
+    for (int dy = 0; dy < dstH; ++dy) {
+        const float fy = minY + ((dy + 0.5f) * 100.0f) / scalePct - 0.5f;
+        for (int dx = 0; dx < dstW; ++dx) {
+            const float fx = minX + ((dx + 0.5f) * 100.0f) / scalePct - 0.5f;
+            const float raw = sampleGlyphBicubic(g, fx, fy);
+            const float t = std::clamp((raw - edgeLo) / (edgeHi - edgeLo), 0.0f, 1.0f);
+            const float sharp = t * t * (3.0f - 2.0f * t) * 15.0f;
+            const int level = std::clamp(static_cast<int>(std::lround(sharp)), 0, 15);
+            if (level < 15) epd_draw_pixel(ox + dx, oy + dy, static_cast<uint8_t>(level << 4), paper);
+        }
+    }
+}
+
+int measureText(const std::string &text) {
+    int w = 0;
+    size_t at = 0;
+    while (at < text.size())
+        w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
+                            [&](int) { --at; }), true)[2];
+    return w;
+}
+
 void label(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
         auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
-                                [&](int) { --at; }));
+                                [&](int) { --at; }), true);
         if (x + g[2] > width - margin) break;
         drawGlyph(x, y, g);
         x += g[2];
     }
 }
 
+void drawTextUnclipped(const std::string &s, int x, int y) {
+    size_t at = 0;
+    while (at < s.size()) {
+        auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
+                                [&](int) { --at; }), true);
+        if (x + g[2] > width) break;
+        drawGlyph(x, y, g);
+        x += g[2];
+    }
+}
+
+const panel::TextRenderer panelText{drawTextUnclipped, measureText};
+
 void beginPage() {
     std::memset(paper, 0xff, framebufferBytes);
 }
 
 void centered(const std::string &text, int y) {
-    int w = 0;
-    size_t at = 0;
-    while (at < text.size())
-        w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-                            [&](int) { --at; }))[2];
-    label(text, std::max(margin,(width-w)/2), y);
+    const int w = measureText(text);
+    label(text, std::max(margin, (width - w) / 2), y);
 }
 
 void button(const std::string &text, int y) {
@@ -158,38 +276,190 @@ void button(const std::string &text, int y) {
     centered(text, y+21);
 }
 
-// The error layout spans 342 px and stays centred in every rotation.
-int errorTop() { return height/2 - 146; }
+std::string stripName(const std::string &entry) {
+    if (!entry.empty() && entry.back() == '/') return entry.substr(0, entry.size() - 1);
+    if (entry.size() > 4 && !strcasecmp(entry.c_str() + entry.size() - 4, ".txt"))
+        return entry.substr(0, entry.size() - 4);
+    return entry;
+}
+
+unsigned firstCoverCodepoint(const std::string &title) {
+    size_t at = 0;
+    unsigned fallback = 0;
+    while (at < title.size()) {
+        const unsigned c = static_cast<unsigned>(readChar(
+            [&] { return at < title.size() ? int(uint8_t(title[at++])) : EOF; },
+            [&](int) { --at; }));
+        if (!fallback) fallback = c;
+        // Skip leading whitespace or book-title brackets so 《笑傲江湖》 shows 笑.
+        if (c == ' ' || c == '\t' || c == '[' || c == '(' ||
+            c == 0x300a || c == 0x3010 || c == 0xff08 || c == 0x300c)
+            continue;
+        return c;
+    }
+    return fallback ? fallback : '?';
+}
+
+std::string truncateText(const std::string &text, int maxWidth) {
+    if (measureText(text) <= maxWidth) return text;
+    const int dotsW = measureText("...");
+    int used = 0;
+    size_t at = 0, cut = 0;
+    while (at < text.size()) {
+        const size_t before = at;
+        const int adv = glyph(readChar(
+            [&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
+            [&](int) { --at; }), true)[2];
+        if (used + adv + dotsW > maxWidth) {
+            cut = before;
+            break;
+        }
+        used += adv;
+        cut = at;
+    }
+    return text.substr(0, cut) + "...";
+}
+
+struct ShelfGrid {
+    int cols, rows;
+    int top, colGap, rowGap;
+    int cellW, cellH;
+    bool landscape;
+};
+
+ShelfGrid shelfGrid() {
+    const bool landscape = width > height;
+    const bool inSubdir = directory != storage::booksDir;
+    ShelfGrid g{};
+    g.landscape = landscape;
+    g.cols = landscape ? 5 : 3;
+    g.rows = landscape ? 2 : 3;
+    g.top = panel::statusBarHeight + (inSubdir ? (landscape ? 44 : 52) : (landscape ? 14 : 18));
+    g.colGap = landscape ? 18 : 20;
+    g.rowGap = landscape ? 10 : 14;
+    g.cellW = (width - 2 * margin - (g.cols - 1) * g.colGap) / g.cols;
+    g.cellH = (height - shelfFooterH - g.top - (g.rows - 1) * g.rowGap) / g.rows;
+    return g;
+}
+
+size_t pageItems() {
+    const ShelfGrid g = shelfGrid();
+    return static_cast<size_t>(g.cols * g.rows);
+}
+
+// The error layout spans 342 px and stays centred below the status bar in every rotation.
+int errorTop() { return panel::statusBarHeight + (height - panel::statusBarHeight - 342) / 2; }
+
+void drawErrorContent(const status::Snapshot &snap) {
+    beginPage();
+    panel::drawStatusBar(paper, width, snap, panelText);
+    const int top = errorTop();
+    epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
+    centered("!", top+13);
+    centered(issue == Issue::card ? "无法读取 SD 卡" :
+             issue == Issue::empty ?
+             (directory == storage::booksDir ? "books 目录没有 TXT 文件" : "此目录没有 TXT 文件") :
+             "文件读取失败", top+92);
+    button(issue == Issue::empty && directory != storage::booksDir ? "返回上一级" : "重新读取", top+174);
+    if (issue == Issue::file) button("返回目录", top+270);
+}
 
 void errorPage(Issue which, papers3::Update update = papers3::Update::normal) {
     issue = which;
     view = View::error;
-    beginPage();
-    const int top = errorTop();
-    epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
-    centered("!", top+13);
-    centered(which == Issue::card ? "无法读取 SD 卡" :
-             which == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", top+92);
-    button(which == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", top+174);
-    if (which == Issue::file) button("返回目录", top+270);
+    overlay = panel::Overlay::none;
+    drawErrorContent(status::read());
     papers3::refresh(update);
     papers3::releasePower();
 }
 
-size_t pageRows() { return (height - 72 - shelfTop) / shelfRow; }
+void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
+                  const std::string &entry) {
+    const bool isDir = !entry.empty() && entry.back() == '/';
+    const std::string title = stripName(entry);
+    const int titleY = cy + cellH - 34;
+    const int availH = cellH - 42;
+    int coverW = std::min(cellW - 14, (availH * 72) / 100);
+    int coverH = std::min(availH - 6, (coverW * 138) / 100);
+    coverW = std::max(60, coverW);
+    coverH = std::max(80, coverH);
+    const int coverX = cx + (cellW - coverW) / 2;
+    const int coverY = cy + (availH - coverH) / 2;
+
+    const uint8_t *bigGlyph = glyph(firstCoverCodepoint(title), true);
+    const int scalePct = landscape ? 240 : 300;
+
+    if (isDir) {
+        const int tabW = (coverW * 42) / 100;
+        const int tabH = 14;
+        // Folder shadow & silhouette.
+        epd_fill_rect({coverX + 3, coverY + tabH + 3, coverW, coverH - tabH}, 0xb0, paper);
+        epd_fill_rect({coverX, coverY, tabW, tabH + 2}, 0xd0, paper);
+        epd_draw_rect({coverX, coverY, tabW, tabH + 2}, 0x30, paper);
+        epd_fill_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0xe0, paper);
+        epd_draw_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0x20, paper);
+        epd_draw_hline(coverX + 1, coverY + tabH, tabW - 2, 0xe0, paper);
+        drawScaledGlyphCentered(coverX, coverY + tabH, coverW, coverH - tabH, bigGlyph, scalePct);
+    } else {
+        // Book cover shadow, spine band, inner frame, and large first character.
+        constexpr int spineW = 14;
+        epd_fill_rect({coverX + 4, coverY + 4, coverW, coverH}, 0xb0, paper);
+        epd_fill_rect({coverX, coverY, coverW, coverH}, 0xff, paper);
+        epd_fill_rect({coverX + 1, coverY + 1, spineW, coverH - 2}, 0xe0, paper);
+        epd_draw_vline(coverX + spineW, coverY + 1, coverH - 2, 0x60, paper);
+        epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
+        epd_draw_rect({coverX + spineW + 8, coverY + 10,
+                       coverW - spineW - 16, coverH - 20}, 0xb0, paper);
+        drawScaledGlyphCentered(coverX + spineW + 8, coverY + 10,
+                                coverW - spineW - 16, coverH - 20, bigGlyph, scalePct);
+    }
+
+    const std::string display = truncateText(title, cellW);
+    const int tw = measureText(display);
+    drawTextUnclipped(display, cx + std::max(0, (cellW - tw) / 2), titleY);
+}
+
+void drawShelfContent(const status::Snapshot &snap) {
+    beginPage();
+    panel::drawStatusBar(paper, width, snap, panelText);
+    const ShelfGrid g = shelfGrid();
+    if (directory != storage::booksDir) {
+        const size_t prefixLen = std::strlen(storage::booksDir) + 1;
+        const std::string rel = directory.size() > prefixLen ? directory.substr(prefixLen) : "";
+        label("< 返回上级  " + rel, margin, panel::statusBarHeight + (g.landscape ? 8 : 12));
+    }
+    const size_t perPage = static_cast<size_t>(g.cols * g.rows);
+    for (size_t i = 0; i < perPage && shelfPage * perPage + i < files.size(); ++i) {
+        const int r = static_cast<int>(i) / g.cols;
+        const int c = static_cast<int>(i) % g.cols;
+        const int cx = margin + c * (g.cellW + g.colGap);
+        const int cy = g.top + r * (g.cellH + g.rowGap);
+        drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i].name);
+    }
+    const size_t totalPages = (files.size() + perPage - 1) / perPage;
+    if (totalPages > 1) {
+        const int dotY = height - shelfFooterH / 2;
+        if (totalPages <= 9) {
+            constexpr int spacing = 18;
+            const int startX = (width - static_cast<int>(totalPages - 1) * spacing) / 2;
+            for (size_t p = 0; p < totalPages; ++p) {
+                const int dx = startX + static_cast<int>(p) * spacing;
+                if (p == shelfPage) epd_fill_circle(dx, dotY, 4, 0x10, paper);
+                else epd_draw_circle(dx, dotY, 4, 0x70, paper);
+            }
+        } else {
+            char pageBuf[24];
+            std::snprintf(pageBuf, sizeof(pageBuf), "%u / %u",
+                          static_cast<unsigned>(shelfPage + 1), static_cast<unsigned>(totalPages));
+            centered(pageBuf, height - 42);
+        }
+    }
+}
 
 void shelf(papers3::Update update = papers3::Update::normal) {
     view = View::shelf;
-    beginPage();
-    label(directory == "/sd" ? "TXT 目录" : "返回上级  " + directory.substr(4), margin, 20);
-    for (size_t i = 0; i < pageRows() && shelfPage*pageRows()+i < files.size(); ++i) {
-        int top = shelfTop+i*shelfRow;
-        label(files[shelfPage*pageRows()+i], margin, top+12);
-        epd_draw_hline(margin,top+shelfRow-1,width-2*margin,0xbb,paper);
-    }
-    if (shelfPage) label("上一页", margin, height-52);
-    if ((shelfPage+1)*pageRows() < files.size()) label("下一页", width-105, height-52);
-    papers3::refresh(update);
+    drawShelfContent(status::read());
+    papers3::refresh(update, papers3::BandTiming::paired);
     papers3::releasePower();
 }
 
@@ -198,28 +468,48 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelfPage = 0;
     DIR *dir = mountCard() ? opendir(directory.c_str()) : nullptr;
     if (!dir) {
+        if (customFont) {
+            activeFont = embeddedFont;
+            heap_caps_free(customFont);
+            customFont = nullptr;
+        }
         if (card) {
             esp_vfs_fat_sdcard_unmount("/sd", card);
             card = nullptr;
         }
-        directory = "/sd";
+        directory = storage::booksDir;
         errorPage(Issue::card, update);
         return;
     }
     while (auto entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
-        if (entry->d_type == DT_DIR) files.push_back(name + "/");
-        else if (name.size() > 4 && !strcasecmp(name.c_str()+name.size()-4,".txt"))
-            files.push_back(name);
+        if (entry->d_type == DT_DIR) {
+            files.push_back({name + "/", true, 0, 0});
+        } else if (name.size() > 4 && !strcasecmp(name.c_str() + name.size() - 4, ".txt")) {
+            const storage::BookRecord rec = storage::loadRecord(directory + "/" + name);
+            files.push_back({std::move(name), false, rec.lastRead, rec.readSeq});
+        }
     }
     closedir(dir);
-    std::sort(files.begin(),files.end());
+    // Sort recently read books first (newest last_read, then readSeq), then folders, then unread books.
+    std::sort(files.begin(), files.end(), [](const ShelfEntry &a, const ShelfEntry &b) {
+        const bool aRead = !a.isDir && (a.lastRead > 0 || a.readSeq > 0);
+        const bool bRead = !b.isDir && (b.lastRead > 0 || b.readSeq > 0);
+        if (aRead != bRead) return aRead;
+        if (aRead && bRead) {
+            if (a.lastRead > 0 && b.lastRead > 0 && a.lastRead != b.lastRead)
+                return a.lastRead > b.lastRead;
+            if (a.readSeq != b.readSeq) return a.readSeq > b.readSeq;
+        }
+        if (a.isDir != b.isDir) return a.isDir;
+        return a.name < b.name;
+    });
     if (files.empty()) {
         errorPage(Issue::empty, update);
         return;
     }
-    shelfPage = std::min(requestedPage, (files.size()-1)/pageRows());
+    shelfPage = std::min(requestedPage, (files.size()-1)/pageItems());
     shelf(update);
 }
 
@@ -258,42 +548,136 @@ long layout(long offset, bool paint) {
     return peek == EOF ? 0 : end;
 }
 
-Bookmark loadProgress() {
-    // NVS limits keys to 15 characters. Derive a stable key from the full FAT path.
+bool loadLegacyNvsBookmark(const std::string &candidatePath, Bookmark &out) {
+    if (!store) return false;
     unsigned char digest[32];
-    ESP_ERROR_CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char *>(path.data()),
-                                   path.size(), digest, 0));
-    std::snprintf(bookmarkKey, sizeof(bookmarkKey), "b%02x%02x%02x%02x%02x%02x%02x",
+    ESP_ERROR_CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char *>(candidatePath.data()),
+                                   candidatePath.size(), digest, 0));
+    char key[16];
+    std::snprintf(key, sizeof(key), "b%02x%02x%02x%02x%02x%02x%02x",
                   digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6]);
+    size_t n = sizeof(out);
+    return nvs_get_blob(store, key, &out, &n) == ESP_OK && n == sizeof(out);
+}
+
+Bookmark loadProgress() {
+    const storage::BookRecord rec = storage::loadRecord(path);
+    if (rec.found) return {rec.page, rec.offset, rec.size, rec.modified};
+
+    // Fallback: migrate bookmark from legacy NVS storage (current path or pre-/books root path).
     Bookmark pos{};
-    if (!store) return pos;
-    size_t n = sizeof(pos);
-    if (nvs_get_blob(store, bookmarkKey, &pos, &n) == ESP_OK && n == sizeof(pos)) return pos;
-    // Older firmware kept a single bookmark under "last".
-    LegacyProgress last{};
-    n = sizeof(last);
-    if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
-        last.path[sizeof(last.path)-1] == 0 && path == last.path)
-        return {last.page, last.offset, last.size, last.modified};
+    if (loadLegacyNvsBookmark(path, pos)) return pos;
+    const size_t prefixLen = std::strlen(storage::booksDir);
+    if (path.compare(0, prefixLen, storage::booksDir) == 0) {
+        const std::string legacyPath = "/sd" + path.substr(prefixLen);
+        if (loadLegacyNvsBookmark(legacyPath, pos)) return pos;
+    }
+    if (store) {
+        LegacyProgress last{};
+        size_t n = sizeof(last);
+        if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
+            last.path[sizeof(last.path) - 1] == 0 && path == last.path)
+            return {last.page, last.offset, last.size, last.modified};
+    }
     return {};
 }
 
 void saveProgress() {
-    Bookmark pos{static_cast<uint32_t>(page), offsets[page-basePage],
-                 fileInfo.st_size, fileInfo.st_mtime};
-    if (!store || nvs_set_blob(store, bookmarkKey, &pos, sizeof(pos)) != ESP_OK ||
-        nvs_commit(store) != ESP_OK)
-        ESP_LOGW("reader","Unable to persist reading position");
+    storage::BookRecord rec{};
+    rec.page = static_cast<uint32_t>(page);
+    rec.offset = offsets[page - basePage];
+    rec.size = fileInfo.st_size;
+    rec.modified = fileInfo.st_mtime;
+    if (!storage::saveRecord(path, rec)) {
+        ESP_LOGW("reader", "Unable to persist reading position to SD");
+    }
+}
+
+void loadRotationLock() {
+    if (!store) return;
+    uint8_t val = 0;
+    if (nvs_get_u8(store, "rotlock", &val) == ESP_OK) rotationLocked = val != 0;
+}
+
+void saveRotationLock() {
+    if (!store) return;
+    nvs_set_u8(store, "rotlock", rotationLocked ? 1 : 0);
+    nvs_commit(store);
+}
+
+bool paintReadingContent() {
+    beginPage();
+    long next = layout(offsets[page-basePage], true);
+    if (next < 0) return false;
+    hasNext = next > 0;
+    if (hasNext && offsets.size() == page-basePage+1) offsets.push_back(next);
+    return true;
 }
 
 bool render(papers3::Update update = papers3::Update::normal) {
-    beginPage();
-    long next = layout(offsets[page-basePage], true);
-    if (next < 0) { errorPage(Issue::file); return false; }
-    hasNext = next > 0;
-    if (hasNext && offsets.size() == page-basePage+1) offsets.push_back(next);
+    if (!paintReadingContent()) { errorPage(Issue::file); return false; }
     // Paired bands finish page turns sooner with the same per-pixel waveform.
     return papers3::refresh(update, papers3::BandTiming::paired);
+}
+
+int fastTestButtonTop(int idx) {
+    return height - 180 + idx * 84;
+}
+
+void drawFastTestSummary(const status::Snapshot &snap) {
+    beginPage();
+    panel::drawStatusBar(paper, width, snap, panelText);
+    centered("快刷测试", panel::statusBarHeight + 24);
+    epd_draw_hline(margin, panel::statusBarHeight + 66, width - 2 * margin, 0xb0, paper);
+
+    const int contentY = panel::statusBarHeight + 96;
+    if (fastResult.ready) {
+        char line1[64], line2[64], line3[64];
+        std::snprintf(line1, sizeof(line1), "%s  %d 帧  %d.%d FPS",
+                      fastResult.isVideo ? "视频播放" : "内置动画",
+                      fastResult.frames, fastResult.fpsTenths / 10, fastResult.fpsTenths % 10);
+        std::snprintf(line2, sizeof(line2), "平均刷新: %d ms", fastResult.avgMs);
+        std::snprintf(line3, sizeof(line3), "最快 %d ms / 最慢 %d ms",
+                      fastResult.minMs, fastResult.maxMs);
+        centered(line1, contentY);
+        centered(line2, contentY + 48);
+        centered(line3, contentY + 96);
+    }
+
+    button("再测一次", fastTestButtonTop(0));
+    button("返回", fastTestButtonTop(1));
+}
+
+void present(papers3::Update update = papers3::Update::normal, bool release = false) {
+    const status::Snapshot snap = status::read();
+    if (view == View::reading) {
+        if (!paintReadingContent()) { errorPage(Issue::file); return; }
+    } else if (view == View::shelf) {
+        drawShelfContent(snap);
+    } else if (view == View::fastTest) {
+        drawFastTestSummary(snap);
+    } else {
+        drawErrorContent(snap);
+    }
+    if (overlay != panel::Overlay::none) {
+        panel::drawOverlay(paper, width, height, overlay, snap, rotationLocked, panelText);
+    }
+    papers3::refresh(update, papers3::BandTiming::paired);
+    if (release) papers3::releasePower();
+}
+
+bool touchSampled() {
+    lgfx::touch_point_t t{};
+    return touchPanel.getTouchRaw(&t, 1) > 0;
+}
+
+void runFastRefreshTest() {
+    if (view != View::fastTest) returnView = view;
+    view = View::fastTest;
+    overlay = panel::Overlay::none;
+    const bool cardReady = card != nullptr || mountCard();
+    fastResult = fast_test::run(paper, rotation, width, height, cardReady, touchSampled, panelText);
+    present(papers3::Update::normal, true);
 }
 
 void openBook(const std::string &file) {
@@ -308,13 +692,14 @@ void openBook(const std::string &file) {
     basePage = page = resume ? saved.page : 0;
     offsets.assign(1, resume ? saved.offset : 0);
     view = View::reading;
-    turnsSinceClean = 0;
-    if (render(papers3::Update::clean)) saveProgress();
+    overlay = panel::Overlay::none;
+    if (render(papers3::Update::normal)) saveProgress();
 }
 
 void goShelf() {
     if (book) { fclose(book); book=nullptr; }
-    scan(shelfPage, papers3::Update::clean);
+    overlay = panel::Overlay::none;
+    scan(0, papers3::Update::normal);
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -324,12 +709,17 @@ papers3::Update sweep(bool forward) {
     return forward == ascending ? papers3::Update::bandsAscending : papers3::Update::bandsDescending;
 }
 
+bool turnShelf(bool forward) {
+    const size_t perPage = pageItems();
+    if (forward ? (shelfPage + 1) * perPage >= files.size() : !shelfPage) return false;
+    if (forward) ++shelfPage; else --shelfPage;
+    shelf(sweep(forward));
+    return true;
+}
+
 bool turn(bool forward) {
     if ((forward && !hasNext) || (!forward && !page)) return false;
     if (!forward && page == basePage) {
-        // Rebuild earlier pages from the start of the file. After a rotation or a
-        // bookmark from another orientation the first known page need not start on
-        // a page boundary of the current layout, so stop at the page reaching it.
         const long anchor = offsets.front();
         if (anchor <= 0) { page = basePage = 0; return false; }
         std::vector<long> earlier{0};
@@ -347,9 +737,7 @@ bool turn(bool forward) {
     }
     const size_t previousPage = page;
     if (forward) ++page; else --page;
-    const bool clean = turnsSinceClean == 9;
-    if (render(clean ? papers3::Update::clean : sweep(forward))) {
-        turnsSinceClean = clean ? 0 : turnsSinceClean + 1;
+    if (render(sweep(forward))) {
         saveProgress();
         return true;
     }
@@ -358,35 +746,99 @@ bool turn(bool forward) {
     return false;
 }
 
+void enterSleep();
+void enterScreenOff();
+void shutdownWithScreensaver();
+
 bool inButton(int x,int y,int top) {
     return x>=margin && x<width-margin && y>=top && y<top+72;
 }
 
 void tap(int x,int y) {
+    if (view == View::fastTest) {
+        if (inButton(x, y, fastTestButtonTop(0))) { runFastRefreshTest(); return; }
+        if (inButton(x, y, fastTestButtonTop(1))) {
+            view = returnView;
+            present(papers3::Update::normal, view != View::reading);
+        }
+        return;
+    }
     if (view == View::error) {
         if (issue == Issue::file && inButton(x,y,errorTop()+270)) { goShelf(); return; }
         if (!inButton(x,y,errorTop()+174)) return;
         if (issue == Issue::file) { openBook(path); return; }
-        if (issue == Issue::empty && directory != "/sd") directory.resize(directory.rfind('/'));
+        if (issue == Issue::empty && directory != storage::booksDir) directory.resize(directory.rfind('/'));
         scan();
     } else if (view == View::reading) {
         turn(x>=width/3);
-    } else if (y<shelfTop && directory!="/sd") {
-        directory.resize(directory.rfind('/'));
-        scan();
-    } else if (y>=height-72) {
-        if (x<width/2 && shelfPage) --shelfPage;
-        if (x>=width/2 && (shelfPage+1)*pageRows()<files.size()) ++shelfPage;
-        shelf();
-    } else if (y>=shelfTop) {
-        size_t r=(y-shelfTop)/shelfRow;
-        size_t i=shelfPage*pageRows()+r;
-        if (r>=size_t(pageRows()) || i>=files.size()) return;
-        std::string file=directory+"/"+files[i];
-        if (file.back()=='/') {
-            directory=file.substr(0,file.size()-1);
+    } else {
+        const ShelfGrid g = shelfGrid();
+        if (directory != storage::booksDir && y >= panel::statusBarHeight && y < g.top) {
+            directory.resize(directory.rfind('/'));
             scan();
-        } else openBook(file);
+        } else if (y >= height - shelfFooterH) {
+            if (files.size() > pageItems()) turnShelf(x >= width / 2);
+        } else if (y >= g.top) {
+            const int stepX = g.cellW + g.colGap;
+            const int stepY = g.cellH + g.rowGap;
+            const int rx = x - margin;
+            const int ry = y - g.top;
+            if (rx < 0 || ry < 0) return;
+            const int c = rx / stepX;
+            const int r = ry / stepY;
+            if (c < 0 || c >= g.cols || r < 0 || r >= g.rows) return;
+            if ((rx % stepX) >= g.cellW || (ry % stepY) >= g.cellH) return;
+            const size_t idx = shelfPage * pageItems() + static_cast<size_t>(r * g.cols + c);
+            if (idx >= files.size()) return;
+            const std::string file = directory + "/" + files[idx].name;
+            if (files[idx].isDir) {
+                directory = file.substr(0, file.size() - 1);
+                scan();
+            } else {
+                openBook(file);
+            }
+        }
+    }
+}
+
+void handleOverlayTap(int x, int y) {
+    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay);
+    switch (hit) {
+    case panel::Hit::none:
+        return;
+    case panel::Hit::dismiss:
+        overlay = panel::Overlay::none;
+        present(papers3::Update::normal, view != View::reading);
+        return;
+    case panel::Hit::toggleWifi:
+        status::setWifiEnabled(!status::wifiEnabled());
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::toggleRotLock:
+        rotationLocked = !rotationLocked;
+        saveRotationLock();
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::powerButton:
+        overlay = panel::Overlay::powerDrawer;
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::powerScreenOff:
+        overlay = panel::Overlay::none;
+        enterScreenOff();
+        return;
+    case panel::Hit::powerShutdown:
+        overlay = panel::Overlay::none;
+        shutdownWithScreensaver();
+        return;
+    case panel::Hit::powerSleep:
+        overlay = panel::Overlay::none;
+        enterSleep();
+        return;
+    case panel::Hit::debugFastTest:
+        overlay = panel::Overlay::none;
+        runFastRefreshTest();
+        return;
     }
 }
 
@@ -410,7 +862,7 @@ void mapTouch(int &x, int &y) {
 }
 
 void reorient(EpdRotation next) {
-    const size_t firstEntry = shelfPage * pageRows();
+    const size_t firstEntry = shelfPage * pageItems();
     applyRotation(next);
     ESP_LOGI("reader", "Rotated to %d (%dx%d)", static_cast<int>(next), width, height);
     if (view == View::reading) {
@@ -418,23 +870,78 @@ void reorient(EpdRotation next) {
         const long anchor = offsets[page-basePage];
         offsets.assign(1, anchor);
         basePage = page;
-        turnsSinceClean = 0;
-        render(papers3::Update::clean);
+        render(papers3::Update::normal);
     } else if (view == View::shelf) {
-        shelfPage = firstEntry / pageRows();
-        shelf(papers3::Update::clean);
+        shelfPage = firstEntry / pageItems();
+        shelf(papers3::Update::normal);
+    } else if (view == View::fastTest) {
+        present(papers3::Update::normal, true);
     } else {
-        errorPage(issue, papers3::Update::clean);
+        errorPage(issue, papers3::Update::normal);
     }
 }
 
 bool remoteTurn(bool forward) {
+    if (overlay != panel::Overlay::none) return false;
     if (view == View::reading) return turn(forward);
     if (view != View::shelf) return false;
-    if (forward ? (shelfPage+1)*pageRows() >= files.size() : !shelfPage) return false;
-    if (forward) ++shelfPage; else --shelfPage;
-    shelf();
-    return true;
+    return turnShelf(forward);
+}
+
+void enterSleep() {
+    sleeping = true;
+    overlay = panel::Overlay::none;
+    ESP_LOGI("reader", "Entering screensaver standby");
+    const bool cardReady = card != nullptr || mountCard();
+    screensaver::render(paper, rotation, width, height, cardReady, centered);
+    papers3::refresh(papers3::Update::clean);
+    papers3::releasePower();
+}
+
+void enterScreenOff() {
+    sleeping = true;
+    overlay = panel::Overlay::none;
+    ESP_LOGI("reader", "Clearing screen and entering standby");
+    beginPage();
+    papers3::refresh(papers3::Update::clean);
+    papers3::releasePower();
+}
+
+void wake() {
+    if (!sleeping) return;
+    sleeping = false;
+    overlay = panel::Overlay::none;
+    ESP_LOGI("reader", "Waking from standby");
+    present(papers3::Update::normal, view != View::reading);
+}
+
+void powerOff() {
+    ESP_LOGI("reader", "Powering off PaperS3");
+    papers3::releasePower();
+    if (book) { fclose(book); book = nullptr; }
+    if (store) { nvs_close(store); store = 0; }
+    if (card) {
+        esp_vfs_fat_sdcard_unmount("/sd", card);
+        card = nullptr;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    // PaperS3's power-hold latch requires pulses on GPIO44 to cut battery power.
+    gpio_set_direction(powerHoldPin, GPIO_MODE_OUTPUT);
+    for (int i = 0; i < 5; ++i) {
+        gpio_set_level(powerHoldPin, 0);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        gpio_set_level(powerHoldPin, 1);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    esp_deep_sleep_start();
+}
+
+void shutdownWithScreensaver() {
+    ESP_LOGI("reader", "Manual shutdown with screensaver");
+    const bool cardReady = card != nullptr || mountCard();
+    screensaver::render(paper, rotation, width, height, cardReady, centered);
+    papers3::refresh(papers3::Update::clean);
+    powerOff();
 }
 }
 
@@ -458,15 +965,23 @@ extern "C" void app_main() {
             if (orientation::read(pose)) { applyRotation(pose); break; }
         }
     }
+    status::begin(true);
     remote::begin();
     if (nvs_open("sdreader", NVS_READWRITE, &store) != ESP_OK)
         ESP_LOGW("reader", "Unable to open bookmark storage");
+    loadRotationLock();
     scan();
-    // Release panel power after one hour without touch input.
-    constexpr TickType_t idleTimeout = pdMS_TO_TICKS(3600000u);
+    // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
+    // Stage 2: power off on battery after 1 hour idle.
+    constexpr TickType_t sleepTimeout = pdMS_TO_TICKS(10u * 60u * 1000u);
+    constexpr TickType_t powerOffTimeout = pdMS_TO_TICKS(60u * 60u * 1000u);
+    constexpr TickType_t longPressTime = pdMS_TO_TICKS(700u);
     TickType_t lastContact = xTaskGetTickCount();
-    bool tracking=false;
-    int sx=0,sy=0,ex=0,ey=0,travel=0;
+    TickType_t batteryIdleSince = lastContact;
+    TickType_t pressStart = 0;
+    bool tracking = false;
+    bool ignoreTouchRelease = false;
+    int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
     TickType_t lastPose = 0;
     for (;;) {
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
@@ -474,30 +989,125 @@ extern "C" void app_main() {
         const bool pressed = touchPanel.getTouchRaw(&touch, 1) > 0;
         int tx = touch.x, ty = touch.y;
         if (pressed) mapTouch(tx, ty);
-        const TickType_t now = xTaskGetTickCount();
-        if (pressed) lastContact = now;
-        else if (now - lastContact > idleTimeout) papers3::releasePower();
+        TickType_t now = xTaskGetTickCount();
+
+        if (sleeping) {
+            if (status::usbConnected()) batteryIdleSince = now;
+            if (pressed) {
+                wake();
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastPose = now;
+                ignoreTouchRelease = true;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            remote::Command command;
+            if (remote::receive(command)) {
+                wake();
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastPose = now;
+                remote::reply(command, true);
+                while (remote::receive(command)) remote::reply(command, false);
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            if (!status::usbConnected() && now - batteryIdleSince >= powerOffTimeout) {
+                powerOff();
+            }
+            vTaskDelay(pdMS_TO_TICKS(60));
+            continue;
+        }
+
+        if (ignoreTouchRelease) {
+            if (pressed) {
+                lastContact = now;
+                batteryIdleSince = now;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            ignoreTouchRelease = false;
+        }
+
+        if (pressed) {
+            lastContact = now;
+            batteryIdleSince = now;
+        }
         remote::Command command;
         while (remote::receive(command)) {
+            const bool acted = remoteTurn(command.forward);
+            now = xTaskGetTickCount();
             lastContact = now;
-            remote::reply(command, remoteTurn(command.forward));
+            batteryIdleSince = now;
+            remote::reply(command, acted);
         }
         EpdRotation next;
-        if (!tracking && now - lastPose >= pdMS_TO_TICKS(100)) {
+        if (!tracking && !rotationLocked && overlay == panel::Overlay::none &&
+            view != View::fastTest && now - lastPose >= pdMS_TO_TICKS(100)) {
             lastPose = now;
-            if (orientation::changed(rotation, next)) reorient(next);
+            if (orientation::changed(rotation, next)) {
+                reorient(next);
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+            }
         }
         if (!tracking && pressed) {
-            sx=ex=tx; sy=ey=ty; travel=0; tracking=true;
+            sx = ex = tx; sy = ey = ty; travel = 0; tracking = true; pressStart = now;
         }
         if (tracking && pressed) {
-            ex=tx; ey=ty;
-            travel=std::max(travel,std::max(std::abs(ex-sx),std::abs(ey-sy)));
+            ex = tx; ey = ty;
+            travel = std::max(travel, std::max(std::abs(ex - sx), std::abs(ey - sy)));
+            // Long-press on the Power tile in the control panel opens the bottom Debug drawer.
+            if (overlay == panel::Overlay::control && travel <= 24 &&
+                panel::inPowerTile(sx, sy, width, height) &&
+                now - pressStart >= longPressTime) {
+                tracking = false;
+                ignoreTouchRelease = true;
+                overlay = panel::Overlay::debugDrawer;
+                present(papers3::Update::normal, true);
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
         }
         if (tracking && !pressed) {
-            tracking=false;
-            if (view == View::reading && sy-ey >= 54 && sy-ey > std::abs(ex-sx)) goShelf();
-            else if (travel<=20) tap(ex,ey);
+            tracking = false;
+            if (overlay != panel::Overlay::none) {
+                if (overlay == panel::Overlay::control &&
+                    sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
+                    overlay = panel::Overlay::none;
+                    present(papers3::Update::normal, view != View::reading);
+                } else if (travel <= 24) {
+                    handleOverlayTap(ex, ey);
+                    if (touchSampled()) ignoreTouchRelease = true;
+                }
+            } else if (sy < 72 && ey - sy >= 54 && ey - sy > std::abs(ex - sx)) {
+                // Swipe down from the top edge opens the 1/3 control panel (with status bar).
+                overlay = panel::Overlay::control;
+                present(papers3::Update::normal, true);
+            } else if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
+                goShelf();
+            } else if (view == View::shelf && std::abs(ex - sx) >= 54 &&
+                       std::abs(ex - sx) > std::abs(ey - sy)) {
+                // Swipe left for next shelf page, swipe right for previous shelf page.
+                turnShelf(ex < sx);
+            } else if (travel <= 20) {
+                tap(ex, ey);
+                if (touchSampled()) ignoreTouchRelease = true;
+            }
+            now = xTaskGetTickCount();
+            lastContact = now;
+            batteryIdleSince = now;
+        }
+        if (!sleeping && !tracking && !pressed && now - lastContact >= sleepTimeout) {
+            enterSleep();
+            continue;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

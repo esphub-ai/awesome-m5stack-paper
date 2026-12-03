@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace storage {
+constexpr char booksDir[] = "/sd/books";
+constexpr char systemsDir[] = "/sd/systems";
+constexpr char fontsDir[] = "/sd/systems/fonts";
+constexpr char screensaversDir[] = "/sd/systems/screensavers";
+constexpr char dataDir[] = "/sd/systems/data";
+
+struct BookRecord {
+    uint32_t page = 0;
+    long offset = 0;
+    int64_t size = 0;
+    int64_t modified = 0;
+    int64_t lastRead = 0;   // Unix epoch seconds when valid (>= 2024), else 0
+    uint64_t readSeq = 0;   // Monotonic counter so offline reads still sort newest-first
+    bool found = false;
+};
+
+// Create /sd/books and /sd/systems/{fonts,screensavers,data} if they do not exist.
+void ensureDirectories();
+
+// Load a book's reading record from /sd/systems/data/<hash>.dat.
+BookRecord loadRecord(const std::string &bookPath);
+
+// Save a book's reading record (updating lastRead and monotonic readSeq) under /sd/systems/data/.
+bool saveRecord(const std::string &bookPath, BookRecord &record);
+
+// Scan /sd/systems/fonts for a valid pre-baked glyph pack (.bin) and load it into PSRAM.
+// Returns nullptr when no valid custom font is present (caller uses built-in font).
+uint8_t *loadCustomFont();
+}
