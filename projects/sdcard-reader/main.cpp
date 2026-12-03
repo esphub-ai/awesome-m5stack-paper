@@ -10,7 +10,9 @@
 #include "remote.h"
 #include "screensaver.h"
 #include "status.h"
+#include "storage.h"
 #include "driver/sdspi_host.h"
+#include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_vfs_fat.h"
 #include <dirent.h>
@@ -34,18 +36,26 @@ int width = 540, height = 960;
 EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
 constexpr int shelfFooterH = 56;
 constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
-extern const uint8_t font[] asm("_binary_glyphs_bin_start");
+extern const uint8_t embeddedFont[] asm("_binary_glyphs_bin_start");
+uint8_t *customFont;
+const uint8_t *activeFont = embeddedFont;
 sdmmc_card_t *card;
 bool busReady;
 FILE *book;
-std::vector<std::string> files;
+struct ShelfEntry {
+    std::string name;
+    bool isDir;
+    int64_t lastRead;
+    uint64_t readSeq;
+};
+std::vector<ShelfEntry> files;
 enum class View { shelf, reading, error, fastTest };
 enum class Issue { card, empty, file };
 View view = View::shelf;
 View returnView = View::shelf;
 Issue issue;
 panel::Overlay overlay = panel::Overlay::none;
-std::string directory = "/sd", path;
+std::string directory = storage::booksDir, path;
 struct LegacyProgress {
     char path[1024];
     uint32_t page;
@@ -58,7 +68,6 @@ struct Bookmark {
     int64_t size, modified;
 };
 fast_test::Result fastResult{};
-char bookmarkKey[16];
 struct stat fileInfo{};
 nvs_handle_t store;
 size_t basePage;
@@ -87,15 +96,21 @@ bool mountCard() {
     slot.host_id = port;
     slot.gpio_cs = GPIO_NUM_47;
     esp_vfs_fat_sdmmc_mount_config_t config{};
-    config.max_files = 4;
-    return esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) == ESP_OK;
+    config.max_files = 8;
+    if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
+    storage::ensureDirectories();
+    if (!customFont) {
+        customFont = storage::loadCustomFont();
+        if (customFont) activeFont = customFont;
+    }
+    return true;
 }
 
 // Each sorted record holds a BMP code point, advance, and a packed 24x30 glyph.
 const uint8_t *glyph(unsigned code) {
     constexpr size_t stride = 363;
-    unsigned count = font[0] | (font[1] << 8);
-    const uint8_t *base = font + 4;
+    unsigned count = activeFont[0] | (activeFont[1] << 8);
+    const uint8_t *base = activeFont + 4;
     unsigned lo = 0, hi = count;
     while (lo < hi) {
         unsigned mid = lo + (hi - lo) / 2;
@@ -304,7 +319,7 @@ struct ShelfGrid {
 
 ShelfGrid shelfGrid() {
     const bool landscape = width > height;
-    const bool inSubdir = directory != "/sd";
+    const bool inSubdir = directory != storage::booksDir;
     ShelfGrid g{};
     g.landscape = landscape;
     g.cols = landscape ? 5 : 3;
@@ -332,8 +347,10 @@ void drawErrorContent(const status::Snapshot &snap) {
     epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
     centered("!", top+13);
     centered(issue == Issue::card ? "无法读取 SD 卡" :
-             issue == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", top+92);
-    button(issue == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", top+174);
+             issue == Issue::empty ?
+             (directory == storage::booksDir ? "books 目录没有 TXT 文件" : "此目录没有 TXT 文件") :
+             "文件读取失败", top+92);
+    button(issue == Issue::empty && directory != storage::booksDir ? "返回上一级" : "重新读取", top+174);
     if (issue == Issue::file) button("返回目录", top+270);
 }
 
@@ -396,8 +413,10 @@ void drawShelfContent(const status::Snapshot &snap) {
     beginPage();
     panel::drawStatusBar(paper, width, snap, panelText);
     const ShelfGrid g = shelfGrid();
-    if (directory != "/sd") {
-        label("< 返回上级  " + directory.substr(4), margin, panel::statusBarHeight + (g.landscape ? 8 : 12));
+    if (directory != storage::booksDir) {
+        const size_t prefixLen = std::strlen(storage::booksDir) + 1;
+        const std::string rel = directory.size() > prefixLen ? directory.substr(prefixLen) : "";
+        label("< 返回上级  " + rel, margin, panel::statusBarHeight + (g.landscape ? 8 : 12));
     }
     const size_t perPage = static_cast<size_t>(g.cols * g.rows);
     for (size_t i = 0; i < perPage && shelfPage * perPage + i < files.size(); ++i) {
@@ -405,7 +424,7 @@ void drawShelfContent(const status::Snapshot &snap) {
         const int c = static_cast<int>(i) % g.cols;
         const int cx = margin + c * (g.cellW + g.colGap);
         const int cy = g.top + r * (g.cellH + g.rowGap);
-        drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i]);
+        drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i].name);
     }
     if (shelfPage) label("上一页", margin, height - 42);
     if ((shelfPage + 1) * perPage < files.size()) label("下一页", width - 105, height - 42);
@@ -423,11 +442,16 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelfPage = 0;
     DIR *dir = mountCard() ? opendir(directory.c_str()) : nullptr;
     if (!dir) {
+        if (customFont) {
+            activeFont = embeddedFont;
+            heap_caps_free(customFont);
+            customFont = nullptr;
+        }
         if (card) {
             esp_vfs_fat_sdcard_unmount("/sd", card);
             card = nullptr;
         }
-        directory = "/sd";
+        directory = storage::booksDir;
         errorPage(Issue::card, update);
         return;
     }
@@ -435,14 +459,26 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
         if (entry->d_type == DT_DIR) {
-            if (directory == "/sd" && !strcasecmp(name.c_str(), "screensavers")) continue;
-            files.push_back(name + "/");
+            files.push_back({name + "/", true, 0, 0});
+        } else if (name.size() > 4 && !strcasecmp(name.c_str() + name.size() - 4, ".txt")) {
+            const storage::BookRecord rec = storage::loadRecord(directory + "/" + name);
+            files.push_back({std::move(name), false, rec.lastRead, rec.readSeq});
         }
-        else if (name.size() > 4 && !strcasecmp(name.c_str()+name.size()-4,".txt"))
-            files.push_back(name);
     }
     closedir(dir);
-    std::sort(files.begin(),files.end());
+    // Sort recently read books first (newest last_read, then readSeq), then folders, then unread books.
+    std::sort(files.begin(), files.end(), [](const ShelfEntry &a, const ShelfEntry &b) {
+        const bool aRead = !a.isDir && (a.lastRead > 0 || a.readSeq > 0);
+        const bool bRead = !b.isDir && (b.lastRead > 0 || b.readSeq > 0);
+        if (aRead != bRead) return aRead;
+        if (aRead && bRead) {
+            if (a.lastRead > 0 && b.lastRead > 0 && a.lastRead != b.lastRead)
+                return a.lastRead > b.lastRead;
+            if (a.readSeq != b.readSeq) return a.readSeq > b.readSeq;
+        }
+        if (a.isDir != b.isDir) return a.isDir;
+        return a.name < b.name;
+    });
     if (files.empty()) {
         errorPage(Issue::empty, update);
         return;
@@ -486,32 +522,49 @@ long layout(long offset, bool paint) {
     return peek == EOF ? 0 : end;
 }
 
-Bookmark loadProgress() {
-    // NVS limits keys to 15 characters. Derive a stable key from the full FAT path.
+bool loadLegacyNvsBookmark(const std::string &candidatePath, Bookmark &out) {
+    if (!store) return false;
     unsigned char digest[32];
-    ESP_ERROR_CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char *>(path.data()),
-                                   path.size(), digest, 0));
-    std::snprintf(bookmarkKey, sizeof(bookmarkKey), "b%02x%02x%02x%02x%02x%02x%02x",
+    ESP_ERROR_CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char *>(candidatePath.data()),
+                                   candidatePath.size(), digest, 0));
+    char key[16];
+    std::snprintf(key, sizeof(key), "b%02x%02x%02x%02x%02x%02x%02x",
                   digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6]);
+    size_t n = sizeof(out);
+    return nvs_get_blob(store, key, &out, &n) == ESP_OK && n == sizeof(out);
+}
+
+Bookmark loadProgress() {
+    const storage::BookRecord rec = storage::loadRecord(path);
+    if (rec.found) return {rec.page, rec.offset, rec.size, rec.modified};
+
+    // Fallback: migrate bookmark from legacy NVS storage (current path or pre-/books root path).
     Bookmark pos{};
-    if (!store) return pos;
-    size_t n = sizeof(pos);
-    if (nvs_get_blob(store, bookmarkKey, &pos, &n) == ESP_OK && n == sizeof(pos)) return pos;
-    // Older firmware kept a single bookmark under "last".
-    LegacyProgress last{};
-    n = sizeof(last);
-    if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
-        last.path[sizeof(last.path)-1] == 0 && path == last.path)
-        return {last.page, last.offset, last.size, last.modified};
+    if (loadLegacyNvsBookmark(path, pos)) return pos;
+    const size_t prefixLen = std::strlen(storage::booksDir);
+    if (path.compare(0, prefixLen, storage::booksDir) == 0) {
+        const std::string legacyPath = "/sd" + path.substr(prefixLen);
+        if (loadLegacyNvsBookmark(legacyPath, pos)) return pos;
+    }
+    if (store) {
+        LegacyProgress last{};
+        size_t n = sizeof(last);
+        if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
+            last.path[sizeof(last.path) - 1] == 0 && path == last.path)
+            return {last.page, last.offset, last.size, last.modified};
+    }
     return {};
 }
 
 void saveProgress() {
-    Bookmark pos{static_cast<uint32_t>(page), offsets[page-basePage],
-                 fileInfo.st_size, fileInfo.st_mtime};
-    if (!store || nvs_set_blob(store, bookmarkKey, &pos, sizeof(pos)) != ESP_OK ||
-        nvs_commit(store) != ESP_OK)
-        ESP_LOGW("reader","Unable to persist reading position");
+    storage::BookRecord rec{};
+    rec.page = static_cast<uint32_t>(page);
+    rec.offset = offsets[page - basePage];
+    rec.size = fileInfo.st_size;
+    rec.modified = fileInfo.st_mtime;
+    if (!storage::saveRecord(path, rec)) {
+        ESP_LOGW("reader", "Unable to persist reading position to SD");
+    }
 }
 
 void loadRotationLock() {
@@ -620,7 +673,7 @@ void openBook(const std::string &file) {
 void goShelf() {
     if (book) { fclose(book); book=nullptr; }
     overlay = panel::Overlay::none;
-    scan(shelfPage, papers3::Update::normal);
+    scan(0, papers3::Update::normal);
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -680,13 +733,13 @@ void tap(int x,int y) {
         if (issue == Issue::file && inButton(x,y,errorTop()+270)) { goShelf(); return; }
         if (!inButton(x,y,errorTop()+174)) return;
         if (issue == Issue::file) { openBook(path); return; }
-        if (issue == Issue::empty && directory != "/sd") directory.resize(directory.rfind('/'));
+        if (issue == Issue::empty && directory != storage::booksDir) directory.resize(directory.rfind('/'));
         scan();
     } else if (view == View::reading) {
         turn(x>=width/3);
     } else {
         const ShelfGrid g = shelfGrid();
-        if (directory != "/sd" && y >= panel::statusBarHeight && y < g.top) {
+        if (directory != storage::booksDir && y >= panel::statusBarHeight && y < g.top) {
             directory.resize(directory.rfind('/'));
             scan();
         } else if (y >= height - shelfFooterH) {
@@ -709,8 +762,8 @@ void tap(int x,int y) {
             if ((rx % stepX) >= g.cellW || (ry % stepY) >= g.cellH) return;
             const size_t idx = shelfPage * pageItems() + static_cast<size_t>(r * g.cols + c);
             if (idx >= files.size()) return;
-            const std::string file = directory + "/" + files[idx];
-            if (file.back() == '/') {
+            const std::string file = directory + "/" + files[idx].name;
+            if (files[idx].isDir) {
                 directory = file.substr(0, file.size() - 1);
                 scan();
             } else {

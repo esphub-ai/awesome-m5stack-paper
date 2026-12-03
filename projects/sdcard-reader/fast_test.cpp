@@ -30,7 +30,9 @@ struct __attribute__((packed)) EpvHeader {
 static_assert(sizeof(EpvHeader) == 16, "EPV1 header must be 16 bytes");
 
 FILE *openVideo(EpvHeader &hdr) {
-    static constexpr const char *paths[] = {"/sd/video.epv", "/sd/debug/video.epv"};
+    static constexpr const char *paths[] = {
+        "/sd/systems/video.epv", "/sd/video.epv", "/sd/debug/video.epv"
+    };
     for (const char *p : paths) {
         FILE *f = std::fopen(p, "rb");
         if (!f) continue;

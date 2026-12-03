@@ -1,7 +1,7 @@
 {
   "id": "455a7be8-fe8e-4707-8e9f-d1ab69cf8ff8",
   "name": "sdcard-reader",
-  "description": "Read UTF-8 text files from microSD on PaperS3 with touch navigation, top status bar and pull-down control panel (Wi-Fi toggle, rotation lock, power/debug drawers), four-way auto-rotation, LAN remote page turns, grayscale Chinese typography, and two-stage Kindle-style screensaver sleep (10 min standby with random 540x960/960x540 PNG/JPG/BMP from /screensavers or built-in vector fallback, 1 hour battery power-off).",
+  "description": "Read UTF-8 text files from microSD (/books) on PaperS3 with cover-grid bookshelf sorted by last-read time, SD-backed reading progress (/systems/data), custom fonts (/systems/fonts), top status bar and pull-down control panel (Wi-Fi toggle, rotation lock, power/debug drawers with MODE_DU fast video test), four-way auto-rotation, LAN remote page turns, and two-stage Kindle-style screensaver sleep (10 min standby with random 540x960/960x540 PNG/JPG/BMP from /systems/screensavers or built-in vector fallback, 1 hour battery power-off).",
   "boards": ["m5stack/papers3"],
   "tags": ["reader", "touch"],
   "author_id": "esphub"

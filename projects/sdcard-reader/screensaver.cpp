@@ -16,7 +16,7 @@
 namespace screensaver {
 namespace {
 constexpr char tag[] = "screensaver";
-constexpr char folder[] = "/sd/screensavers";
+constexpr const char *folders[] = {"/sd/systems/screensavers", "/sd/screensavers"};
 constexpr int panelShort = 540, panelLong = 960;
 constexpr size_t framebufferBytes = panelShort * panelLong / 2;
 constexpr size_t minFileBytes = 24;
@@ -343,7 +343,9 @@ void drawDefault(uint8_t *paper, int width, int height, CenteredText drawCentere
 bool render(uint8_t *paper, EpdRotation rotation, int width, int height,
             bool cardReady, CenteredText drawCentered) {
     if (cardReady) {
-        if (DIR *dir = opendir(folder)) {
+        for (const char *folder : folders) {
+            DIR *dir = opendir(folder);
+            if (!dir) continue;
             std::vector<std::string> candidates;
             while (auto entry = readdir(dir)) {
                 if (candidates.size() >= maxCandidates) break;
@@ -355,22 +357,22 @@ bool render(uint8_t *paper, EpdRotation rotation, int width, int height,
             }
             closedir(dir);
 
-            if (!candidates.empty()) {
-                // Fisher-Yates shuffle using hardware RNG.
-                for (size_t i = candidates.size() - 1; i > 0; --i) {
-                    const size_t j = esp_random() % (i + 1);
-                    std::swap(candidates[i], candidates[j]);
-                }
-                // Avoid repeating the previous screensaver when another choice exists.
-                if (candidates.size() > 1 && candidates.front() == lastImage) {
-                    std::swap(candidates.front(), candidates.back());
-                }
-                for (const auto &name : candidates) {
-                    const std::string fullPath = std::string(folder) + "/" + name;
-                    if (renderFile(fullPath, paper, rotation, width, height)) {
-                        lastImage = name;
-                        return true;
-                    }
+            if (candidates.empty()) continue;
+
+            // Fisher-Yates shuffle using hardware RNG.
+            for (size_t i = candidates.size() - 1; i > 0; --i) {
+                const size_t j = esp_random() % (i + 1);
+                std::swap(candidates[i], candidates[j]);
+            }
+            // Avoid repeating the previous screensaver when another choice exists.
+            if (candidates.size() > 1 && candidates.front() == lastImage) {
+                std::swap(candidates.front(), candidates.back());
+            }
+            for (const auto &name : candidates) {
+                const std::string fullPath = std::string(folder) + "/" + name;
+                if (renderFile(fullPath, paper, rotation, width, height)) {
+                    lastImage = name;
+                    return true;
                 }
             }
         }
