@@ -6,7 +6,9 @@
 #include "eh_agent.h"
 #include "orientation.h"
 #include "remote.h"
+#include "screensaver.h"
 #include "driver/sdspi_host.h"
+#include "esp_sleep.h"
 #include "esp_vfs_fat.h"
 #include <dirent.h>
 #include <cmath>
@@ -28,6 +30,8 @@ constexpr size_t framebufferBytes = 540 * 960 / 2;
 int width = 540, height = 960;
 EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
 constexpr int shelfTop = 70, shelfRow = 64;
+constexpr gpio_num_t usbDetectPin = GPIO_NUM_5;
+constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
 extern const uint8_t font[] asm("_binary_glyphs_bin_start");
 sdmmc_card_t *card;
 bool busReady;
@@ -56,6 +60,7 @@ size_t basePage;
 size_t shelfPage, page;
 std::vector<long> offsets;
 bool hasNext;
+bool sleeping;
 unsigned turnsSinceClean;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
@@ -209,7 +214,10 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     while (auto entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
-        if (entry->d_type == DT_DIR) files.push_back(name + "/");
+        if (entry->d_type == DT_DIR) {
+            if (directory == "/sd" && !strcasecmp(name.c_str(), "screensavers")) continue;
+            files.push_back(name + "/");
+        }
         else if (name.size() > 4 && !strcasecmp(name.c_str()+name.size()-4,".txt"))
             files.push_back(name);
     }
@@ -436,11 +444,61 @@ bool remoteTurn(bool forward) {
     shelf();
     return true;
 }
+
+bool usbConnected() {
+    return gpio_get_level(usbDetectPin) == 1;
+}
+
+void enterSleep() {
+    sleeping = true;
+    ESP_LOGI("reader", "Entering screensaver standby");
+    const bool cardReady = card != nullptr || mountCard();
+    screensaver::render(paper, rotation, width, height, cardReady, centered);
+    papers3::refresh(papers3::Update::clean);
+    papers3::releasePower();
+}
+
+void wake() {
+    if (!sleeping) return;
+    sleeping = false;
+    ESP_LOGI("reader", "Waking from screensaver");
+    if (view == View::reading) {
+        turnsSinceClean = 0;
+        render(papers3::Update::clean);
+    } else if (view == View::shelf) {
+        shelf(papers3::Update::clean);
+    } else {
+        errorPage(issue, papers3::Update::clean);
+    }
+}
+
+void powerOff() {
+    ESP_LOGI("reader", "Idle power-off triggered");
+    papers3::releasePower();
+    if (book) { fclose(book); book = nullptr; }
+    if (store) { nvs_close(store); store = 0; }
+    if (card) {
+        esp_vfs_fat_sdcard_unmount("/sd", card);
+        card = nullptr;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    // PaperS3's power-hold latch requires pulses on GPIO44 to cut battery power.
+    gpio_set_direction(powerHoldPin, GPIO_MODE_OUTPUT);
+    for (int i = 0; i < 5; ++i) {
+        gpio_set_level(powerHoldPin, 0);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        gpio_set_level(powerHoldPin, 1);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    esp_deep_sleep_start();
+}
 }
 
 extern "C" void app_main() {
     ESP_ERROR_CHECK(eh_agent_start());
     ESP_ERROR_CHECK(eh_manage_wifi());
+    gpio_reset_pin(usbDetectPin);
+    gpio_set_direction(usbDetectPin, GPIO_MODE_INPUT);
     paper = papers3::initDisplay();
     auto touchConfig = touchPanel.config();
     touchConfig.pin_sda = 41;
@@ -462,11 +520,15 @@ extern "C" void app_main() {
     if (nvs_open("sdreader", NVS_READWRITE, &store) != ESP_OK)
         ESP_LOGW("reader", "Unable to open bookmark storage");
     scan();
-    // Release panel power after one hour without touch input.
-    constexpr TickType_t idleTimeout = pdMS_TO_TICKS(3600000u);
+    // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
+    // Stage 2: power off on battery after 1 hour idle.
+    constexpr TickType_t sleepTimeout = pdMS_TO_TICKS(10u * 60u * 1000u);
+    constexpr TickType_t powerOffTimeout = pdMS_TO_TICKS(60u * 60u * 1000u);
     TickType_t lastContact = xTaskGetTickCount();
-    bool tracking=false;
-    int sx=0,sy=0,ex=0,ey=0,travel=0;
+    TickType_t batteryIdleSince = lastContact;
+    bool tracking = false;
+    bool ignoreTouchRelease = false;
+    int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
     TickType_t lastPose = 0;
     for (;;) {
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
@@ -474,30 +536,89 @@ extern "C" void app_main() {
         const bool pressed = touchPanel.getTouchRaw(&touch, 1) > 0;
         int tx = touch.x, ty = touch.y;
         if (pressed) mapTouch(tx, ty);
-        const TickType_t now = xTaskGetTickCount();
-        if (pressed) lastContact = now;
-        else if (now - lastContact > idleTimeout) papers3::releasePower();
+        TickType_t now = xTaskGetTickCount();
+
+        if (sleeping) {
+            if (usbConnected()) batteryIdleSince = now;
+            if (pressed) {
+                wake();
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastPose = now;
+                ignoreTouchRelease = true;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            remote::Command command;
+            if (remote::receive(command)) {
+                wake();
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastPose = now;
+                remote::reply(command, true);
+                while (remote::receive(command)) remote::reply(command, false);
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            if (!usbConnected() && now - batteryIdleSince >= powerOffTimeout) {
+                powerOff();
+            }
+            vTaskDelay(pdMS_TO_TICKS(60));
+            continue;
+        }
+
+        if (ignoreTouchRelease) {
+            if (pressed) {
+                lastContact = now;
+                batteryIdleSince = now;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            ignoreTouchRelease = false;
+        }
+
+        if (pressed) {
+            lastContact = now;
+            batteryIdleSince = now;
+        }
         remote::Command command;
         while (remote::receive(command)) {
+            const bool acted = remoteTurn(command.forward);
+            now = xTaskGetTickCount();
             lastContact = now;
-            remote::reply(command, remoteTurn(command.forward));
+            batteryIdleSince = now;
+            remote::reply(command, acted);
         }
         EpdRotation next;
         if (!tracking && now - lastPose >= pdMS_TO_TICKS(100)) {
             lastPose = now;
-            if (orientation::changed(rotation, next)) reorient(next);
+            if (orientation::changed(rotation, next)) {
+                reorient(next);
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+            }
         }
         if (!tracking && pressed) {
-            sx=ex=tx; sy=ey=ty; travel=0; tracking=true;
+            sx = ex = tx; sy = ey = ty; travel = 0; tracking = true;
         }
         if (tracking && pressed) {
-            ex=tx; ey=ty;
-            travel=std::max(travel,std::max(std::abs(ex-sx),std::abs(ey-sy)));
+            ex = tx; ey = ty;
+            travel = std::max(travel, std::max(std::abs(ex - sx), std::abs(ey - sy)));
         }
         if (tracking && !pressed) {
-            tracking=false;
-            if (view == View::reading && sy-ey >= 54 && sy-ey > std::abs(ex-sx)) goShelf();
-            else if (travel<=20) tap(ex,ey);
+            tracking = false;
+            if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) goShelf();
+            else if (travel <= 20) tap(ex, ey);
+            now = xTaskGetTickCount();
+            lastContact = now;
+            batteryIdleSince = now;
+        }
+        if (!tracking && !pressed && now - lastContact >= sleepTimeout) {
+            enterSleep();
+            continue;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
