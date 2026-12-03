@@ -193,6 +193,7 @@ void shelf(papers3::Update update = papers3::Update::normal) {
         epd_draw_hline(margin,top+shelfRow-1,width-2*margin,0xbb,paper);
     }
     if (shelfPage) label("上一页", margin, height-52);
+    centered("休眠", height-52);
     if ((shelfPage+1)*pageRows() < files.size()) label("下一页", width-105, height-52);
     papers3::refresh(update);
     papers3::releasePower();
@@ -366,6 +367,8 @@ bool turn(bool forward) {
     return false;
 }
 
+void enterSleep();
+
 bool inButton(int x,int y,int top) {
     return x>=margin && x<width-margin && y>=top && y<top+72;
 }
@@ -383,9 +386,13 @@ void tap(int x,int y) {
         directory.resize(directory.rfind('/'));
         scan();
     } else if (y>=height-72) {
-        if (x<width/2 && shelfPage) --shelfPage;
-        if (x>=width/2 && (shelfPage+1)*pageRows()<files.size()) ++shelfPage;
-        shelf();
+        if (x<width/3) {
+            if (shelfPage) { --shelfPage; shelf(); }
+        } else if (x>=width*2/3) {
+            if ((shelfPage+1)*pageRows()<files.size()) { ++shelfPage; shelf(); }
+        } else {
+            enterSleep();
+        }
     } else if (y>=shelfTop) {
         size_t r=(y-shelfTop)/shelfRow;
         size_t i=shelfPage*pageRows()+r;
@@ -616,7 +623,7 @@ extern "C" void app_main() {
             lastContact = now;
             batteryIdleSince = now;
         }
-        if (!tracking && !pressed && now - lastContact >= sleepTimeout) {
+        if (!sleeping && !tracking && !pressed && now - lastContact >= sleepTimeout) {
             enterSleep();
             continue;
         }
