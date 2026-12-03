@@ -5,10 +5,13 @@
 #include "papers3_refresh.h"
 #include "eh_agent.h"
 #include "orientation.h"
+#include "panel.h"
 #include "remote.h"
 #include "screensaver.h"
+#include "status.h"
 #include "driver/sdspi_host.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include <dirent.h>
 #include <cmath>
@@ -29,18 +32,21 @@ constexpr size_t framebufferBytes = 540 * 960 / 2;
 // Logical page size for the current rotation.
 int width = 540, height = 960;
 EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
-constexpr int shelfTop = 70, shelfRow = 64;
-constexpr gpio_num_t usbDetectPin = GPIO_NUM_5;
+constexpr int shelfHeaderY = panel::statusBarHeight + 14;
+constexpr int shelfTop = panel::statusBarHeight + 62;
+constexpr int shelfRow = 64;
 constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
 extern const uint8_t font[] asm("_binary_glyphs_bin_start");
 sdmmc_card_t *card;
 bool busReady;
 FILE *book;
 std::vector<std::string> files;
-enum class View { shelf, reading, error };
+enum class View { shelf, reading, error, fastTest };
 enum class Issue { card, empty, file };
 View view = View::shelf;
+View returnView = View::shelf;
 Issue issue;
+panel::Overlay overlay = panel::Overlay::none;
 std::string directory = "/sd", path;
 struct LegacyProgress {
     char path[1024];
@@ -53,6 +59,12 @@ struct Bookmark {
     long offset;
     int64_t size, modified;
 };
+struct FastTestStats {
+    int normalAvg, normalMin, normalMax;
+    int bandAvg, bandMin, bandMax;
+    bool ready;
+};
+FastTestStats fastStats{};
 char bookmarkKey[16];
 struct stat fileInfo{};
 nvs_handle_t store;
@@ -61,7 +73,7 @@ size_t shelfPage, page;
 std::vector<long> offsets;
 bool hasNext;
 bool sleeping;
-unsigned turnsSinceClean;
+bool rotationLocked;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
 
@@ -134,6 +146,15 @@ void drawGlyph(int x, int y, const uint8_t *g, bool reading = false) {
     }
 }
 
+int measureText(const std::string &text) {
+    int w = 0;
+    size_t at = 0;
+    while (at < text.size())
+        w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
+                            [&](int) { --at; }))[2];
+    return w;
+}
+
 void label(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
@@ -145,17 +166,26 @@ void label(const std::string &s, int x, int y) {
     }
 }
 
+void drawTextUnclipped(const std::string &s, int x, int y) {
+    size_t at = 0;
+    while (at < s.size()) {
+        auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
+                                [&](int) { --at; }));
+        if (x + g[2] > width) break;
+        drawGlyph(x, y, g);
+        x += g[2];
+    }
+}
+
+const panel::TextRenderer panelText{drawTextUnclipped, measureText};
+
 void beginPage() {
     std::memset(paper, 0xff, framebufferBytes);
 }
 
 void centered(const std::string &text, int y) {
-    int w = 0;
-    size_t at = 0;
-    while (at < text.size())
-        w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-                            [&](int) { --at; }))[2];
-    label(text, std::max(margin,(width-w)/2), y);
+    const int w = measureText(text);
+    label(text, std::max(margin, (width - w) / 2), y);
 }
 
 void button(const std::string &text, int y) {
@@ -163,30 +193,36 @@ void button(const std::string &text, int y) {
     centered(text, y+21);
 }
 
-// The error layout spans 342 px and stays centred in every rotation.
-int errorTop() { return height/2 - 146; }
+// The error layout spans 342 px and stays centred below the status bar in every rotation.
+int errorTop() { return panel::statusBarHeight + (height - panel::statusBarHeight - 342) / 2; }
+
+void drawErrorContent(const status::Snapshot &snap) {
+    beginPage();
+    panel::drawStatusBar(paper, width, snap, panelText);
+    const int top = errorTop();
+    epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
+    centered("!", top+13);
+    centered(issue == Issue::card ? "无法读取 SD 卡" :
+             issue == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", top+92);
+    button(issue == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", top+174);
+    if (issue == Issue::file) button("返回目录", top+270);
+}
 
 void errorPage(Issue which, papers3::Update update = papers3::Update::normal) {
     issue = which;
     view = View::error;
-    beginPage();
-    const int top = errorTop();
-    epd_draw_rect({width/2-25, top, 50, 55}, 0, paper);
-    centered("!", top+13);
-    centered(which == Issue::card ? "无法读取 SD 卡" :
-             which == Issue::empty ? "此目录没有 TXT 文件" : "文件读取失败", top+92);
-    button(which == Issue::empty && directory != "/sd" ? "返回上一级" : "重新读取", top+174);
-    if (which == Issue::file) button("返回目录", top+270);
+    overlay = panel::Overlay::none;
+    drawErrorContent(status::read());
     papers3::refresh(update);
     papers3::releasePower();
 }
 
 size_t pageRows() { return (height - 72 - shelfTop) / shelfRow; }
 
-void shelf(papers3::Update update = papers3::Update::normal) {
-    view = View::shelf;
+void drawShelfContent(const status::Snapshot &snap) {
     beginPage();
-    label(directory == "/sd" ? "TXT 目录" : "返回上级  " + directory.substr(4), margin, 20);
+    panel::drawStatusBar(paper, width, snap, panelText);
+    label(directory == "/sd" ? "TXT 目录" : "返回上级  " + directory.substr(4), margin, shelfHeaderY);
     for (size_t i = 0; i < pageRows() && shelfPage*pageRows()+i < files.size(); ++i) {
         int top = shelfTop+i*shelfRow;
         label(files[shelfPage*pageRows()+i], margin, top+12);
@@ -195,6 +231,11 @@ void shelf(papers3::Update update = papers3::Update::normal) {
     if (shelfPage) label("上一页", margin, height-52);
     centered("休眠", height-52);
     if ((shelfPage+1)*pageRows() < files.size()) label("下一页", width-105, height-52);
+}
+
+void shelf(papers3::Update update = papers3::Update::normal) {
+    view = View::shelf;
+    drawShelfContent(status::read());
     papers3::refresh(update);
     papers3::releasePower();
 }
@@ -295,14 +336,158 @@ void saveProgress() {
         ESP_LOGW("reader","Unable to persist reading position");
 }
 
-bool render(papers3::Update update = papers3::Update::normal) {
+void loadRotationLock() {
+    if (!store) return;
+    uint8_t val = 0;
+    if (nvs_get_u8(store, "rotlock", &val) == ESP_OK) rotationLocked = val != 0;
+}
+
+void saveRotationLock() {
+    if (!store) return;
+    nvs_set_u8(store, "rotlock", rotationLocked ? 1 : 0);
+    nvs_commit(store);
+}
+
+bool paintReadingContent() {
     beginPage();
     long next = layout(offsets[page-basePage], true);
-    if (next < 0) { errorPage(Issue::file); return false; }
+    if (next < 0) return false;
     hasNext = next > 0;
     if (hasNext && offsets.size() == page-basePage+1) offsets.push_back(next);
+    return true;
+}
+
+bool render(papers3::Update update = papers3::Update::normal) {
+    if (!paintReadingContent()) { errorPage(Issue::file); return false; }
     // Paired bands finish page turns sooner with the same per-pixel waveform.
     return papers3::refresh(update, papers3::BandTiming::paired);
+}
+
+int fastTestButtonTop(int idx) {
+    return height - 180 + idx * 84;
+}
+
+void drawFastTestSummary(const status::Snapshot &snap) {
+    beginPage();
+    panel::drawStatusBar(paper, width, snap, panelText);
+    centered("快刷测试", panel::statusBarHeight + 24);
+    epd_draw_hline(margin, panel::statusBarHeight + 66, width - 2 * margin, 0xb0, paper);
+
+    const int contentY = panel::statusBarHeight + 92;
+    if (fastStats.ready) {
+        char line1[64], line2[64], line3[64], line4[64];
+        std::snprintf(line1, sizeof(line1), "普通刷新 (6 帧): 平均 %d ms", fastStats.normalAvg);
+        std::snprintf(line2, sizeof(line2), "最快 %d ms / 最慢 %d ms", fastStats.normalMin, fastStats.normalMax);
+        std::snprintf(line3, sizeof(line3), "条带刷新 (6 帧): 平均 %d ms", fastStats.bandAvg);
+        std::snprintf(line4, sizeof(line4), "最快 %d ms / 最慢 %d ms", fastStats.bandMin, fastStats.bandMax);
+        label(line1, margin, contentY);
+        label(line2, margin, contentY + 42);
+        label(line3, margin, contentY + 104);
+        label(line4, margin, contentY + 146);
+    }
+
+    // 16-level grayscale bar for visual ghosting/contrast inspection.
+    const int barY = height - 240;
+    if (barY > contentY + 190) {
+        const int barW = width - 2 * margin;
+        for (int i = 0; i < 16; ++i) {
+            const int x0 = margin + (barW * i) / 16;
+            const int x1 = margin + (barW * (i + 1)) / 16;
+            epd_fill_rect({x0, barY, x1 - x0, 32}, static_cast<uint8_t>(i << 4), paper);
+        }
+        epd_draw_rect({margin, barY, barW, 32}, 0x20, paper);
+    }
+
+    button("再测一次", fastTestButtonTop(0));
+    button("返回", fastTestButtonTop(1));
+}
+
+void present(papers3::Update update = papers3::Update::normal, bool release = false) {
+    const status::Snapshot snap = status::read();
+    if (view == View::reading) {
+        if (!paintReadingContent()) { errorPage(Issue::file); return; }
+    } else if (view == View::shelf) {
+        drawShelfContent(snap);
+    } else if (view == View::fastTest) {
+        drawFastTestSummary(snap);
+    } else {
+        drawErrorContent(snap);
+    }
+    if (overlay != panel::Overlay::none) {
+        panel::drawOverlay(paper, width, height, overlay, snap, rotationLocked, panelText);
+    }
+    papers3::refresh(update, papers3::BandTiming::paired);
+    if (release) papers3::releasePower();
+}
+
+void runFastRefreshTest() {
+    if (view != View::fastTest) returnView = view;
+    view = View::fastTest;
+    overlay = panel::Overlay::none;
+
+    constexpr int normalFrames = 6;
+    constexpr int bandFrames = 6;
+    constexpr int totalFrames = normalFrames + bandFrames;
+    int normalSum = 0, normalMin = 999999, normalMax = 0;
+    int bandSum = 0, bandMin = 999999, bandMax = 0;
+    int lastMs = 0;
+
+    for (int f = 0; f < totalFrames; ++f) {
+        const bool banded = f >= normalFrames;
+        beginPage();
+        panel::drawStatusBar(paper, width, status::read(), panelText);
+        centered("快刷测试", panel::statusBarHeight + 24);
+        epd_draw_hline(margin, panel::statusBarHeight + 66, width - 2 * margin, 0xb0, paper);
+
+        char progress[64];
+        std::snprintf(progress, sizeof(progress), "%s  %d / %d",
+                      banded ? "条带刷新" : "普通刷新", f + 1, totalFrames);
+        centered(progress, panel::statusBarHeight + 94);
+        if (lastMs > 0) {
+            char prev[48];
+            std::snprintf(prev, sizeof(prev), "%d ms", lastMs);
+            centered(prev, panel::statusBarHeight + 138);
+        }
+
+        // Moving high-contrast block and alternating text band to inspect speed and ghosting.
+        const int trackW = width - 2 * margin;
+        const int trackY = panel::statusBarHeight + 200;
+        const int blockW = trackW / 4;
+        const int offset = ((trackW - blockW) * f) / (totalFrames - 1);
+        epd_draw_rect({margin, trackY, trackW, 56}, 0x20, paper);
+        epd_fill_rect({margin + offset, trackY, blockW, 56}, 0x10, paper);
+
+        const int sampleY = trackY + 84;
+        if (sampleY + 40 < height - margin) {
+            centered((f & 1) ? "PaperS3 0123456789" : "快刷测试 ABCDEFGH", sampleY);
+        }
+
+        const int64_t t0 = esp_timer_get_time();
+        const papers3::Update mode = !banded ? papers3::Update::normal :
+            ((f & 1) ? papers3::Update::bandsDescending : papers3::Update::bandsAscending);
+        papers3::refresh(mode, papers3::BandTiming::paired);
+        lastMs = static_cast<int>((esp_timer_get_time() - t0) / 1000);
+
+        if (!banded) {
+            normalSum += lastMs;
+            normalMin = std::min(normalMin, lastMs);
+            normalMax = std::max(normalMax, lastMs);
+        } else {
+            bandSum += lastMs;
+            bandMin = std::min(bandMin, lastMs);
+            bandMax = std::max(bandMax, lastMs);
+        }
+    }
+
+    fastStats = {
+        normalSum / normalFrames, normalMin, normalMax,
+        bandSum / bandFrames, bandMin, bandMax,
+        true
+    };
+    ESP_LOGI("reader", "Fast refresh test: normal avg=%dms (%d..%d), band avg=%dms (%d..%d)",
+             fastStats.normalAvg, fastStats.normalMin, fastStats.normalMax,
+             fastStats.bandAvg, fastStats.bandMin, fastStats.bandMax);
+    present(papers3::Update::normal, true);
 }
 
 void openBook(const std::string &file) {
@@ -317,13 +502,14 @@ void openBook(const std::string &file) {
     basePage = page = resume ? saved.page : 0;
     offsets.assign(1, resume ? saved.offset : 0);
     view = View::reading;
-    turnsSinceClean = 0;
-    if (render(papers3::Update::clean)) saveProgress();
+    overlay = panel::Overlay::none;
+    if (render(papers3::Update::normal)) saveProgress();
 }
 
 void goShelf() {
     if (book) { fclose(book); book=nullptr; }
-    scan(shelfPage, papers3::Update::clean);
+    overlay = panel::Overlay::none;
+    scan(shelfPage, papers3::Update::normal);
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -356,9 +542,7 @@ bool turn(bool forward) {
     }
     const size_t previousPage = page;
     if (forward) ++page; else --page;
-    const bool clean = turnsSinceClean == 9;
-    if (render(clean ? papers3::Update::clean : sweep(forward))) {
-        turnsSinceClean = clean ? 0 : turnsSinceClean + 1;
+    if (render(sweep(forward))) {
         saveProgress();
         return true;
     }
@@ -368,12 +552,22 @@ bool turn(bool forward) {
 }
 
 void enterSleep();
+void enterScreenOff();
+void shutdownWithScreensaver();
 
 bool inButton(int x,int y,int top) {
     return x>=margin && x<width-margin && y>=top && y<top+72;
 }
 
 void tap(int x,int y) {
+    if (view == View::fastTest) {
+        if (inButton(x, y, fastTestButtonTop(0))) { runFastRefreshTest(); return; }
+        if (inButton(x, y, fastTestButtonTop(1))) {
+            view = returnView;
+            present(papers3::Update::normal, view != View::reading);
+        }
+        return;
+    }
     if (view == View::error) {
         if (issue == Issue::file && inButton(x,y,errorTop()+270)) { goShelf(); return; }
         if (!inButton(x,y,errorTop()+174)) return;
@@ -382,7 +576,7 @@ void tap(int x,int y) {
         scan();
     } else if (view == View::reading) {
         turn(x>=width/3);
-    } else if (y<shelfTop && directory!="/sd") {
+    } else if (y>=panel::statusBarHeight && y<shelfTop && directory!="/sd") {
         directory.resize(directory.rfind('/'));
         scan();
     } else if (y>=height-72) {
@@ -402,6 +596,47 @@ void tap(int x,int y) {
             directory=file.substr(0,file.size()-1);
             scan();
         } else openBook(file);
+    }
+}
+
+void handleOverlayTap(int x, int y) {
+    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay);
+    switch (hit) {
+    case panel::Hit::none:
+        return;
+    case panel::Hit::dismiss:
+        overlay = panel::Overlay::none;
+        present(papers3::Update::normal, view != View::reading);
+        return;
+    case panel::Hit::toggleWifi:
+        status::setWifiEnabled(!status::wifiEnabled());
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::toggleRotLock:
+        rotationLocked = !rotationLocked;
+        saveRotationLock();
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::powerButton:
+        overlay = panel::Overlay::powerDrawer;
+        present(papers3::Update::normal, true);
+        return;
+    case panel::Hit::powerScreenOff:
+        overlay = panel::Overlay::none;
+        enterScreenOff();
+        return;
+    case panel::Hit::powerShutdown:
+        overlay = panel::Overlay::none;
+        shutdownWithScreensaver();
+        return;
+    case panel::Hit::powerSleep:
+        overlay = panel::Overlay::none;
+        enterSleep();
+        return;
+    case panel::Hit::debugFastTest:
+        overlay = panel::Overlay::none;
+        runFastRefreshTest();
+        return;
     }
 }
 
@@ -433,17 +668,19 @@ void reorient(EpdRotation next) {
         const long anchor = offsets[page-basePage];
         offsets.assign(1, anchor);
         basePage = page;
-        turnsSinceClean = 0;
-        render(papers3::Update::clean);
+        render(papers3::Update::normal);
     } else if (view == View::shelf) {
         shelfPage = firstEntry / pageRows();
-        shelf(papers3::Update::clean);
+        shelf(papers3::Update::normal);
+    } else if (view == View::fastTest) {
+        present(papers3::Update::normal, true);
     } else {
-        errorPage(issue, papers3::Update::clean);
+        errorPage(issue, papers3::Update::normal);
     }
 }
 
 bool remoteTurn(bool forward) {
+    if (overlay != panel::Overlay::none) return false;
     if (view == View::reading) return turn(forward);
     if (view != View::shelf) return false;
     if (forward ? (shelfPage+1)*pageRows() >= files.size() : !shelfPage) return false;
@@ -452,12 +689,9 @@ bool remoteTurn(bool forward) {
     return true;
 }
 
-bool usbConnected() {
-    return gpio_get_level(usbDetectPin) == 1;
-}
-
 void enterSleep() {
     sleeping = true;
+    overlay = panel::Overlay::none;
     ESP_LOGI("reader", "Entering screensaver standby");
     const bool cardReady = card != nullptr || mountCard();
     screensaver::render(paper, rotation, width, height, cardReady, centered);
@@ -465,22 +699,25 @@ void enterSleep() {
     papers3::releasePower();
 }
 
+void enterScreenOff() {
+    sleeping = true;
+    overlay = panel::Overlay::none;
+    ESP_LOGI("reader", "Clearing screen and entering standby");
+    beginPage();
+    papers3::refresh(papers3::Update::clean);
+    papers3::releasePower();
+}
+
 void wake() {
     if (!sleeping) return;
     sleeping = false;
-    ESP_LOGI("reader", "Waking from screensaver");
-    if (view == View::reading) {
-        turnsSinceClean = 0;
-        render(papers3::Update::clean);
-    } else if (view == View::shelf) {
-        shelf(papers3::Update::clean);
-    } else {
-        errorPage(issue, papers3::Update::clean);
-    }
+    overlay = panel::Overlay::none;
+    ESP_LOGI("reader", "Waking from standby");
+    present(papers3::Update::normal, view != View::reading);
 }
 
 void powerOff() {
-    ESP_LOGI("reader", "Idle power-off triggered");
+    ESP_LOGI("reader", "Powering off PaperS3");
     papers3::releasePower();
     if (book) { fclose(book); book = nullptr; }
     if (store) { nvs_close(store); store = 0; }
@@ -499,13 +736,19 @@ void powerOff() {
     }
     esp_deep_sleep_start();
 }
+
+void shutdownWithScreensaver() {
+    ESP_LOGI("reader", "Manual shutdown with screensaver");
+    const bool cardReady = card != nullptr || mountCard();
+    screensaver::render(paper, rotation, width, height, cardReady, centered);
+    papers3::refresh(papers3::Update::clean);
+    powerOff();
+}
 }
 
 extern "C" void app_main() {
     ESP_ERROR_CHECK(eh_agent_start());
     ESP_ERROR_CHECK(eh_manage_wifi());
-    gpio_reset_pin(usbDetectPin);
-    gpio_set_direction(usbDetectPin, GPIO_MODE_INPUT);
     paper = papers3::initDisplay();
     auto touchConfig = touchPanel.config();
     touchConfig.pin_sda = 41;
@@ -523,16 +766,20 @@ extern "C" void app_main() {
             if (orientation::read(pose)) { applyRotation(pose); break; }
         }
     }
+    status::begin(true);
     remote::begin();
     if (nvs_open("sdreader", NVS_READWRITE, &store) != ESP_OK)
         ESP_LOGW("reader", "Unable to open bookmark storage");
+    loadRotationLock();
     scan();
     // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
     // Stage 2: power off on battery after 1 hour idle.
     constexpr TickType_t sleepTimeout = pdMS_TO_TICKS(10u * 60u * 1000u);
     constexpr TickType_t powerOffTimeout = pdMS_TO_TICKS(60u * 60u * 1000u);
+    constexpr TickType_t longPressTime = pdMS_TO_TICKS(700u);
     TickType_t lastContact = xTaskGetTickCount();
     TickType_t batteryIdleSince = lastContact;
+    TickType_t pressStart = 0;
     bool tracking = false;
     bool ignoreTouchRelease = false;
     int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
@@ -546,7 +793,7 @@ extern "C" void app_main() {
         TickType_t now = xTaskGetTickCount();
 
         if (sleeping) {
-            if (usbConnected()) batteryIdleSince = now;
+            if (status::usbConnected()) batteryIdleSince = now;
             if (pressed) {
                 wake();
                 now = xTaskGetTickCount();
@@ -569,7 +816,7 @@ extern "C" void app_main() {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
-            if (!usbConnected() && now - batteryIdleSince >= powerOffTimeout) {
+            if (!status::usbConnected() && now - batteryIdleSince >= powerOffTimeout) {
                 powerOff();
             }
             vTaskDelay(pdMS_TO_TICKS(60));
@@ -599,7 +846,8 @@ extern "C" void app_main() {
             remote::reply(command, acted);
         }
         EpdRotation next;
-        if (!tracking && now - lastPose >= pdMS_TO_TICKS(100)) {
+        if (!tracking && !rotationLocked && overlay == panel::Overlay::none &&
+            view != View::fastTest && now - lastPose >= pdMS_TO_TICKS(100)) {
             lastPose = now;
             if (orientation::changed(rotation, next)) {
                 reorient(next);
@@ -609,16 +857,45 @@ extern "C" void app_main() {
             }
         }
         if (!tracking && pressed) {
-            sx = ex = tx; sy = ey = ty; travel = 0; tracking = true;
+            sx = ex = tx; sy = ey = ty; travel = 0; tracking = true; pressStart = now;
         }
         if (tracking && pressed) {
             ex = tx; ey = ty;
             travel = std::max(travel, std::max(std::abs(ex - sx), std::abs(ey - sy)));
+            // Long-press on the Power tile in the control panel opens the bottom Debug drawer.
+            if (overlay == panel::Overlay::control && travel <= 24 &&
+                panel::inPowerTile(sx, sy, width, height) &&
+                now - pressStart >= longPressTime) {
+                tracking = false;
+                ignoreTouchRelease = true;
+                overlay = panel::Overlay::debugDrawer;
+                present(papers3::Update::normal, true);
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
         }
         if (tracking && !pressed) {
             tracking = false;
-            if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) goShelf();
-            else if (travel <= 20) tap(ex, ey);
+            if (overlay != panel::Overlay::none) {
+                if (overlay == panel::Overlay::control &&
+                    sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
+                    overlay = panel::Overlay::none;
+                    present(papers3::Update::normal, view != View::reading);
+                } else if (travel <= 24) {
+                    handleOverlayTap(ex, ey);
+                }
+            } else if (sy < 72 && ey - sy >= 54 && ey - sy > std::abs(ex - sx)) {
+                // Swipe down from the top edge opens the 1/3 control panel (with status bar).
+                overlay = panel::Overlay::control;
+                present(papers3::Update::normal, true);
+            } else if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
+                goShelf();
+            } else if (travel <= 20) {
+                tap(ex, ey);
+            }
             now = xTaskGetTickCount();
             lastContact = now;
             batteryIdleSince = now;

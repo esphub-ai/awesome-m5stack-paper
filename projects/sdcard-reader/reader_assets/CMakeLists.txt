@@ -1,2 +1,2 @@
 idf_component_register(EMBED_FILES glyphs.bin
-    REQUIRES fatfs sdmmc esp_driver_sdspi)
+    REQUIRES fatfs sdmmc esp_driver_sdspi esp_adc)
