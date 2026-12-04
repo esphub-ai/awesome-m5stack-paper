@@ -227,12 +227,4 @@ uint8_t *loadCustomFontByName(const std::string &filename, size_t *outSize) {
              static_cast<unsigned long>(size));
     return buf;
 }
-
-uint8_t *loadCustomFont(size_t *outSize) {
-    if (outSize) *outSize = 0;
-    for (const auto &name : listCustomFonts()) {
-        if (uint8_t *buf = loadCustomFontByName(name, outSize)) return buf;
-    }
-    return nullptr;
-}
 }

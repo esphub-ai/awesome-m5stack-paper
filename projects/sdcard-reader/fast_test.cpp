@@ -3,6 +3,7 @@
 #include "papers3_refresh.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -30,24 +31,20 @@ struct __attribute__((packed)) EpvHeader {
 static_assert(sizeof(EpvHeader) == 16, "EPV1 header must be 16 bytes");
 
 FILE *openVideo(EpvHeader &hdr) {
-    static constexpr const char *paths[] = {
-        "/sd/systems/video.epv", "/sd/video.epv", "/sd/debug/video.epv"
-    };
-    for (const char *p : paths) {
-        FILE *f = std::fopen(p, "rb");
-        if (!f) continue;
-        if (std::fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
-            std::memcmp(hdr.magic, "EPV1", 4) == 0 &&
-            hdr.flags == 0 &&
-            hdr.frames > 0 &&
-            ((hdr.width == panelShort && hdr.height == panelLong) ||
-             (hdr.width == panelLong && hdr.height == panelShort))) {
-            ESP_LOGI(tag, "Playing EPV1 video %s (%ux%u @ %u fps, %lu frames)",
-                     p, hdr.width, hdr.height, hdr.fps, static_cast<unsigned long>(hdr.frames));
-            return f;
-        }
-        std::fclose(f);
+    constexpr const char *path = "/sd/systems/video.epv";
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return nullptr;
+    if (std::fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+        std::memcmp(hdr.magic, "EPV1", 4) == 0 &&
+        hdr.flags == 0 &&
+        hdr.frames > 0 &&
+        ((hdr.width == panelShort && hdr.height == panelLong) ||
+         (hdr.width == panelLong && hdr.height == panelShort))) {
+        ESP_LOGI(tag, "Playing EPV1 video %s (%ux%u @ %u fps, %lu frames)",
+                 path, hdr.width, hdr.height, hdr.fps, static_cast<unsigned long>(hdr.frames));
+        return f;
     }
+    std::fclose(f);
     return nullptr;
 }
 
@@ -187,6 +184,7 @@ Result run(uint8_t *paper, EpdRotation rotation, int width, int height,
     const int64_t wallStart = esp_timer_get_time();
 
     for (uint32_t f = 0; f < totalFrames; ++f) {
+        esp_task_wdt_reset();
         if (f > 0 && isTouched && isTouched()) break;
 
         const int64_t frameStart = esp_timer_get_time();

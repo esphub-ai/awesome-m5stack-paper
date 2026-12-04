@@ -324,13 +324,13 @@ void Book::close() {
         file_ = nullptr;
     }
     isDir_ = false;
-    baseDir_.clear();
-    entries_.clear();
-    title_.clear();
-    author_.clear();
-    coverPath_.clear();
-    spine_.clear();
-    toc_.clear();
+    std::string().swap(baseDir_);
+    std::vector<ZipEntry>().swap(entries_);
+    std::string().swap(title_);
+    std::string().swap(author_);
+    std::string().swap(coverPath_);
+    std::vector<SpineItem>().swap(spine_);
+    std::vector<TocItem>().swap(toc_);
     totalSpineBytes_ = 0;
 }
 
@@ -471,27 +471,13 @@ bool Book::parseZipDirectory() {
 }
 
 const ZipEntry *Book::findEntry(const std::string &path) const {
-    auto matchName = [&](const std::string &candidate) -> const ZipEntry * {
-        for (const auto &e : entries_) {
-            if (e.name == candidate) return &e;
-        }
-        const std::string low = toLowerAscii(candidate);
-        for (const auto &e : entries_) {
-            if (toLowerAscii(e.name) == low) return &e;
-        }
-        return nullptr;
-    };
-
     const std::string clean = resolveRelativePath("", path);
-    if (const ZipEntry *e = matchName(clean)) return e;
-
-    // Fallback: match raw path (e.g. if archive stored literal %20 instead of decoded spaces).
-    std::string raw = stripFragmentAndQuery(path);
-    std::replace(raw.begin(), raw.end(), '\\', '/');
-    while (raw.size() >= 2 && raw[0] == '.' && raw[1] == '/') raw.erase(0, 2);
-    while (!raw.empty() && raw[0] == '/') raw.erase(0, 1);
-    if (raw != clean) {
-        if (const ZipEntry *e = matchName(raw)) return e;
+    for (const auto &e : entries_) {
+        if (e.name == clean) return &e;
+    }
+    const std::string low = toLowerAscii(clean);
+    for (const auto &e : entries_) {
+        if (toLowerAscii(e.name) == low) return &e;
     }
     return nullptr;
 }
@@ -574,32 +560,23 @@ bool Book::readEntry(const std::string &entryPath, std::vector<uint8_t> &out,
 
 bool Book::parseContainer(std::string &opfPath) const {
     std::vector<uint8_t> raw;
-    if (readEntry("META-INF/container.xml", raw, 64 * 1024)) {
-        const std::string xml(reinterpret_cast<const char *>(raw.data()), raw.size());
-        size_t pos = 0;
-        while ((pos = xml.find('<', pos)) != std::string::npos) {
-            const size_t end = xml.find('>', pos);
-            if (end == std::string::npos) break;
-            const std::string tag = xml.substr(pos, end - pos + 1);
-            bool isClose = false, isSelf = false;
-            const std::string name = parseTagName(tag, isClose, isSelf);
-            if (!isClose && name == "rootfile") {
-                const std::string fp = getAttr(tag, "full-path");
-                if (!fp.empty()) {
-                    opfPath = resolveRelativePath("", fp);
-                    return true;
-                }
+    if (!readEntry("META-INF/container.xml", raw, 64 * 1024)) return false;
+    const std::string xml(reinterpret_cast<const char *>(raw.data()), raw.size());
+    size_t pos = 0;
+    while ((pos = xml.find('<', pos)) != std::string::npos) {
+        const size_t end = xml.find('>', pos);
+        if (end == std::string::npos) break;
+        const std::string tag = xml.substr(pos, end - pos + 1);
+        bool isClose = false, isSelf = false;
+        const std::string name = parseTagName(tag, isClose, isSelf);
+        if (!isClose && name == "rootfile") {
+            const std::string fp = getAttr(tag, "full-path");
+            if (!fp.empty()) {
+                opfPath = resolveRelativePath("", fp);
+                return true;
             }
-            pos = end + 1;
         }
-    }
-
-    // Fallback: locate the first .opf entry in the archive.
-    for (const auto &e : entries_) {
-        if (e.name.size() > 4 && !strcasecmp(e.name.c_str() + e.name.size() - 4, ".opf")) {
-            opfPath = e.name;
-            return true;
-        }
+        pos = end + 1;
     }
     return false;
 }
@@ -879,58 +856,6 @@ void Book::parseNcxToc(const std::string &ncxPath) {
     }
 }
 
-void Book::probeFallbackCover() {
-    if (!coverPath_.empty() || spine_.empty()) return;
-
-    // Check if the first spine item is a cover wrapper containing an <img> or SVG <image>.
-    std::vector<uint8_t> raw;
-    if (readEntry(spine_[0].path, raw, 64 * 1024)) {
-        const std::string html(reinterpret_cast<const char *>(raw.data()), raw.size());
-        const std::string chDir = dirOf(spine_[0].path);
-        size_t pos = 0;
-        while ((pos = html.find('<', pos)) != std::string::npos) {
-            const size_t gt = html.find('>', pos);
-            if (gt == std::string::npos) break;
-            const std::string tag = html.substr(pos, gt - pos + 1);
-            pos = gt + 1;
-            bool isClose = false, isSelf = false;
-            const std::string name = parseTagName(tag, isClose, isSelf);
-            if (!isClose && (name == "img" || name == "image")) {
-                std::string src = getAttr(tag, "src");
-                if (src.empty()) src = getAttr(tag, "xlink:href");
-                if (src.empty()) src = getAttr(tag, "href");
-                if (!src.empty()) {
-                    const std::string resolved = resolveRelativePath(chDir, src);
-                    const ZipEntry *ze = findEntry(resolved);
-                    if (ze) {
-                        const std::string low = toLowerAscii(ze->name);
-                        if (low.size() > 4 &&
-                            (low.rfind(".jpg") == low.size() - 4 ||
-                             low.rfind(".jpeg") == low.size() - 5 ||
-                             low.rfind(".png") == low.size() - 4 ||
-                             low.rfind(".bmp") == low.size() - 4)) {
-                            coverPath_ = ze->name;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Secondary fallback: look for an image entry named "cover.*".
-    for (const auto &e : entries_) {
-        const std::string low = toLowerAscii(e.name);
-        if (low.find("cover") != std::string::npos &&
-            (low.rfind(".jpg") == low.size() - 4 ||
-             low.rfind(".jpeg") == low.size() - 5 ||
-             low.rfind(".png") == low.size() - 4)) {
-            coverPath_ = e.name;
-            return;
-        }
-    }
-}
-
 void Book::finalizeToc() {
     // Collapse consecutive duplicate TOC items pointing to the same spine chapter with same title.
     std::vector<TocItem> clean;
@@ -992,7 +917,6 @@ bool Book::open(const std::string &filePath) {
 
     if (!navPath.empty()) parseNavToc(navPath);
     if (toc_.empty() && !ncxPath.empty()) parseNcxToc(ncxPath);
-    probeFallbackCover();
     finalizeToc();
     return true;
 }

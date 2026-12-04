@@ -19,15 +19,14 @@
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include <dirent.h>
 #include <cmath>
 #include <cstring>
-#include <memory>
 #include <sys/stat.h>
 #include "nvs.h"
-#include "mbedtls/sha256.h"
 #include "esp_log.h"
 #include <strings.h>
 #include <algorithm>
@@ -84,17 +83,6 @@ View returnView = View::shelf;
 Issue issue;
 panel::Overlay overlay = panel::Overlay::none;
 std::string directory = storage::booksDir, path;
-struct LegacyProgress {
-    char path[1024];
-    uint32_t page;
-    long offset;
-    int64_t size, modified;
-};
-struct LegacyNvsBookmark {
-    uint32_t page;
-    long offset;
-    int64_t size, modified;
-};
 struct Bookmark {
     uint32_t chapter;
     uint32_t page;
@@ -549,6 +537,7 @@ void drawShelfContent(const status::Snapshot &snap) {
     }
     const size_t perPage = static_cast<size_t>(g.cols * g.rows);
     for (size_t i = 0; i < perPage && shelfPage * perPage + i < files.size(); ++i) {
+        esp_task_wdt_reset();
         const int r = static_cast<int>(i) / g.cols;
         const int c = static_cast<int>(i) % g.cols;
         const int cx = margin + c * (g.cellW + g.colGap);
@@ -583,6 +572,24 @@ void shelf(papers3::Update update = papers3::Update::normal) {
     papers3::releasePower();
 }
 
+void sortShelfEntries() {
+    // Strict weak ordering: recently read books first (readSeq desc, then lastRead desc),
+    // then folders, then unread books alphabetically.
+    std::sort(files.begin(), files.end(), [](const ShelfEntry &a, const ShelfEntry &b) {
+        const auto tier = [](const ShelfEntry &e) -> int {
+            if (!e.isDir && (e.readSeq > 0 || e.lastRead > 0)) return 0;
+            return e.isDir ? 1 : 2;
+        };
+        const int ta = tier(a), tb = tier(b);
+        if (ta != tb) return ta < tb;
+        if (ta == 0) {
+            if (a.readSeq != b.readSeq) return a.readSeq > b.readSeq;
+            if (a.lastRead != b.lastRead) return a.lastRead > b.lastRead;
+        }
+        return a.name < b.name;
+    });
+}
+
 void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::normal) {
     files.clear();
     shelfPage = 0;
@@ -595,7 +602,10 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     }
     size_t scanned = 0;
     while (auto entry = readdir(dir)) {
-        if ((++scanned % 16) == 0) vTaskDelay(1);
+        if ((++scanned % 8) == 0) {
+            esp_task_wdt_reset();
+            vTaskDelay(1);
+        }
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
         const std::string full = directory + "/" + name;
@@ -627,21 +637,7 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         }
     }
     closedir(dir);
-    // Strict weak ordering: recently read books first (readSeq desc, then lastRead desc),
-    // then folders, then unread books alphabetically.
-    std::sort(files.begin(), files.end(), [](const ShelfEntry &a, const ShelfEntry &b) {
-        const auto tier = [](const ShelfEntry &e) -> int {
-            if (!e.isDir && (e.readSeq > 0 || e.lastRead > 0)) return 0;
-            return e.isDir ? 1 : 2;
-        };
-        const int ta = tier(a), tb = tier(b);
-        if (ta != tb) return ta < tb;
-        if (ta == 0) {
-            if (a.readSeq != b.readSeq) return a.readSeq > b.readSeq;
-            if (a.lastRead != b.lastRead) return a.lastRead > b.lastRead;
-        }
-        return a.name < b.name;
-    });
+    sortShelfEntries();
     if (files.empty()) {
         errorPage(Issue::empty, update);
         return;
@@ -654,10 +650,11 @@ void closeBook() {
     if (book) { fclose(book); book = nullptr; }
     if (isEpubBook) {
         epubBook.close();
-        epubChapterText.clear();
+        std::string().swap(epubChapterText);
         epubChapter = 0;
         isEpubBook = false;
     }
+    std::vector<long>().swap(offsets);
 }
 
 // Layout is shared by painting and lazy reconstruction of earlier page offsets.
@@ -680,42 +677,9 @@ std::string currentBookTitle() {
     return stripName(base);
 }
 
-bool loadLegacyNvsBookmark(const std::string &candidatePath, Bookmark &out) {
-    if (!store) return false;
-    unsigned char digest[32];
-    ESP_ERROR_CHECK(mbedtls_sha256(reinterpret_cast<const unsigned char *>(candidatePath.data()),
-                                   candidatePath.size(), digest, 0));
-    char key[16];
-    std::snprintf(key, sizeof(key), "b%02x%02x%02x%02x%02x%02x%02x",
-                  digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6]);
-    LegacyNvsBookmark legacy{};
-    size_t n = sizeof(legacy);
-    if (nvs_get_blob(store, key, &legacy, &n) == ESP_OK && n == sizeof(legacy)) {
-        out = {0, legacy.page, legacy.offset, legacy.size, legacy.modified};
-        return true;
-    }
-    return false;
-}
-
 Bookmark loadProgress() {
     const storage::BookRecord rec = storage::loadRecord(path);
     if (rec.found) return {rec.chapter, rec.page, rec.offset, rec.size, rec.modified};
-
-    // Fallback: migrate bookmark from legacy NVS storage (current path or pre-/books root path).
-    Bookmark pos{};
-    if (loadLegacyNvsBookmark(path, pos)) return pos;
-    const size_t prefixLen = std::strlen(storage::booksDir);
-    if (path.compare(0, prefixLen, storage::booksDir) == 0) {
-        const std::string legacyPath = "/sd" + path.substr(prefixLen);
-        if (loadLegacyNvsBookmark(legacyPath, pos)) return pos;
-    }
-    if (store) {
-        auto last = std::make_unique<LegacyProgress>();
-        size_t n = sizeof(LegacyProgress);
-        if (nvs_get_blob(store, "last", last.get(), &n) == ESP_OK && n == sizeof(LegacyProgress) &&
-            last->path[sizeof(last->path) - 1] == 0 && path == last->path)
-            return {0, last->page, last->offset, last->size, last->modified};
-    }
     return {};
 }
 
@@ -971,11 +935,37 @@ void openBook(const std::string &file,
 }
 
 void goShelf() {
-    ESP_LOGI("reader", "Leaving reading view to shelf");
+    const bool heapOk = heap_caps_check_integrity_all(true);
+    ESP_LOGI("reader", "goShelf start heap_ok=%d dram=%lu psram=%lu stack_hwm=%lu",
+             heapOk ? 1 : 0,
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
     closeBook();
     overlay = panel::Overlay::none;
-    scan(0, papers3::Update::clean);
-    ESP_LOGI("reader", "Returned to shelf (%u entries)", static_cast<unsigned>(files.size()));
+    if (!files.empty() && card) {
+        if (!path.empty()) {
+            const size_t slash = path.rfind('/');
+            const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+            const storage::BookRecord rec = storage::loadRecord(path);
+            for (auto &entry : files) {
+                if (!entry.isDir && entry.name == base) {
+                    entry.lastRead = rec.lastRead;
+                    entry.readSeq = rec.readSeq;
+                    break;
+                }
+            }
+            sortShelfEntries();
+        }
+        shelfPage = 0;
+        shelf(papers3::Update::clean);
+    } else {
+        scan(0, papers3::Update::clean);
+    }
+    ESP_LOGI("reader", "goShelf done entries=%u dram=%lu stack_hwm=%lu",
+             static_cast<unsigned>(files.size()),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -1029,7 +1019,10 @@ bool turn(bool forward) {
                     if (nxt <= 0) break;
                     if (nxt <= chOffsets.back()) break;
                     chOffsets.push_back(nxt);
-                    if ((chOffsets.size() % 16) == 0) vTaskDelay(1);
+                    if ((chOffsets.size() % 8) == 0) {
+                        esp_task_wdt_reset();
+                        vTaskDelay(1);
+                    }
                 }
                 basePage = 0;
                 page = chOffsets.size() - 1;
@@ -1047,18 +1040,43 @@ bool turn(bool forward) {
     if (!forward && page == basePage) {
         const long anchor = offsets.front();
         if (anchor <= 0) { page = basePage = 0; return false; }
-        std::vector<long> earlier{0};
+        // Reconstruct backwards from at most 32 KiB before anchor so multi-MB files
+        // never stall the UI scanning from byte 0.
+        constexpr long maxBackWindow = 32 * 1024;
+        long windowStart = 0;
+        if (anchor > maxBackWindow) {
+            windowStart = anchor - maxBackWindow;
+            if (isEpubBook) {
+                const size_t nl = epubChapterText.find('\n', static_cast<size_t>(windowStart));
+                if (nl != std::string::npos && static_cast<long>(nl + 1) < anchor) {
+                    windowStart = static_cast<long>(nl + 1);
+                }
+            } else if (book && std::fseek(book, windowStart, SEEK_SET) == 0) {
+                while (windowStart < anchor) {
+                    const int c = std::fgetc(book);
+                    ++windowStart;
+                    if (c == '\n' || c == EOF) break;
+                }
+                if (windowStart >= anchor) windowStart = anchor - maxBackWindow;
+            }
+        }
+        std::vector<long> earlier{windowStart};
         for (;;) {
-            long next = layout(earlier.back(),false);
+            long next = layout(earlier.back(), false);
             if (next <= earlier.back()) { errorPage(Issue::file); return false; }
             if (next >= anchor) break;
             earlier.push_back(next);
-            if ((earlier.size() % 16) == 0) vTaskDelay(1);
+            if ((earlier.size() % 8) == 0) {
+                esp_task_wdt_reset();
+                vTaskDelay(1);
+            }
         }
-        page = earlier.size();
-        earlier.insert(earlier.end(),offsets.begin(),offsets.end());
+        const size_t added = earlier.size();
+        const size_t newBasePage = (windowStart == 0) ? 0 : (basePage >= added ? basePage - added : 0);
+        page = newBasePage + added;
+        earlier.insert(earlier.end(), offsets.begin(), offsets.end());
         offsets.swap(earlier);
-        basePage=0;
+        basePage = newBasePage;
     }
     const size_t previousPage = page;
     if (forward) ++page; else --page;
@@ -1427,6 +1445,7 @@ bool pollSdHotplug() {
 
 void powerOff() {
     ESP_LOGI("reader", "Powering off PaperS3");
+    esp_task_wdt_delete(nullptr);
     papers3::releasePower();
     unmountCard(false);
     if (store) { nvs_close(store); store = 0; }
@@ -1452,13 +1471,16 @@ void shutdownWithScreensaver() {
 }
 
 extern "C" void app_main() {
-    ESP_LOGI("reader", "Boot reset_reason=%d free_dram=%lu free_psram=%lu",
+    ESP_LOGI("reader", "Boot reset_reason=%d free_dram=%lu free_psram=%lu stack_hwm=%lu",
              static_cast<int>(esp_reset_reason()),
              static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
+    ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
     ESP_ERROR_CHECK(eh_agent_start());
     ESP_ERROR_CHECK(eh_manage_wifi());
     paper = papers3::initDisplay();
+    esp_task_wdt_reset();
     auto touchConfig = touchPanel.config();
     touchConfig.pin_sda = 41;
     touchConfig.pin_scl = 42;
@@ -1483,7 +1505,9 @@ extern "C" void app_main() {
     loadRotationLock();
     loadReadingStyle();
     loadSelectedFontName();
+    esp_task_wdt_reset();
     scan();
+    esp_task_wdt_reset();
     // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
     // Stage 2: power off on battery after 1 hour idle.
     constexpr TickType_t sleepTimeout = pdMS_TO_TICKS(10u * 60u * 1000u);
@@ -1500,6 +1524,7 @@ extern "C" void app_main() {
     TickType_t lastPose = 0;
     TickType_t lastSdPoll = lastContact;
     for (;;) {
+        esp_task_wdt_reset();
         // Keep all I2C_NUM_1 access (GT911, BMI270, BM8563) strictly on app_main.
         status::syncRtcIfPending();
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
@@ -1633,6 +1658,7 @@ extern "C" void app_main() {
                 present(papers3::Update::normal, true);
             } else if (view == View::reading && sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
                 goShelf();
+                if (touchSampled()) ignoreTouchRelease = true;
             } else if (view == View::shelf && std::abs(ex - sx) >= 54 &&
                        std::abs(ex - sx) > std::abs(ey - sy)) {
                 // Swipe left for next shelf page, swipe right for previous shelf page.

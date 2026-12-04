@@ -17,6 +17,7 @@ struct Glyph {
     uint16_t baseline;
     bool compressed;
     const uint8_t *data;
+    size_t dataBytes;
 };
 
 struct Pack {
