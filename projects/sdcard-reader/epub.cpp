@@ -913,8 +913,27 @@ bool hasValidTocCache(const std::string &cachePath, int64_t fileSize, int64_t fi
                     std::memcmp(hdr.magic, "ETOC", 4) == 0 &&
                     hdr.version == 1 &&
                     hdr.size == fileSize && hdr.mtime == fileMtime &&
-                    hdr.spineCount > 0 && hdr.spineCount <= 4096 && hdr.tocCount <= 4096;
+                    hdr.spineCount <= 4096 && hdr.tocCount <= 4096;
     std::fclose(f);
+    return ok;
+}
+
+bool writeNegativeTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime) {
+    if (cachePath.empty()) return false;
+    FILE *f = std::fopen(cachePath.c_str(), "wb");
+    if (!f) return false;
+    TocCacheHeader hdr{};
+    std::memcpy(hdr.magic, "ETOC", 4);
+    hdr.version = 1;
+    hdr.reserved = 0;
+    hdr.size = fileSize;
+    hdr.mtime = fileMtime;
+    hdr.totalSpineBytes = 0;
+    hdr.spineCount = 0;
+    hdr.tocCount = 0;
+    const bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 && !std::ferror(f);
+    std::fclose(f);
+    if (!ok) std::remove(cachePath.c_str());
     return ok;
 }
 

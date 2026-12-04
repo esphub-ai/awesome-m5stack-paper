@@ -30,6 +30,9 @@ bool hasValidDiskCache(const std::string &epubPath, int64_t fileSize, int64_t fi
 bool buildDiskCacheFromBook(const std::string &epubPath, int64_t fileSize, int64_t fileMtime,
                             const epub::Book &book);
 
+// Write an empty negative cover cache marker so unreadable EPUBs are not re-parsed on every boot.
+void writeNegativeDiskCache(const std::string &epubPath, int64_t fileSize, int64_t fileMtime);
+
 // Return a cached EPUB cover & title (from PSRAM cache, /sd/systems/data/<hash>.cov,
 // or freshly extracted, decoded, and cached on first encounter). Returns nullptr if
 // EPUB metadata cannot be opened. Pointer remains valid until clearCache() or the

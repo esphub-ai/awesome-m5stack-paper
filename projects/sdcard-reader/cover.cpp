@@ -360,6 +360,12 @@ bool buildDiskCacheFromBook(const std::string &epubPath, int64_t fileSize, int64
     return true;
 }
 
+void writeNegativeDiskCache(const std::string &epubPath, int64_t fileSize, int64_t fileMtime) {
+    Thumbnail empty{};
+    const std::string cachePath = storage::cacheBasePath(epubPath) + ".cov";
+    writeCache(cachePath, fileSize, fileMtime, empty);
+}
+
 const Thumbnail *loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize,
                                       int64_t fileMtime) {
     ensureMemCache();

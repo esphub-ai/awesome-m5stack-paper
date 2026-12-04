@@ -92,6 +92,9 @@ bool isEpubPackageDir(const std::string &dirPath);
 // Fast header check for a valid cached EPUB TOC/spine file matching (fileSize, fileMtime).
 bool hasValidTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime);
 
+// Persist a negative TOC marker for unreadable/corrupt EPUBs so subsequent boots do not rescan them.
+bool writeNegativeTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime);
+
 // Lightweight helper for bookshelf scanning: quickly extract title + cover bytes from an EPUB.
 bool extractMetadataAndCover(const std::string &filePath, std::string &outTitle,
                              std::vector<uint8_t> &outCoverBytes,

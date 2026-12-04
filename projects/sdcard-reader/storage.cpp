@@ -21,9 +21,12 @@ constexpr char tag[] = "storage";
 constexpr int64_t minValidEpoch = 1704067200LL; // 2024-01-01 00:00:00 UTC
 constexpr size_t maxFontBytes = 6 * 1024 * 1024;
 constexpr char seqFile[] = "/sd/systems/data/_seq.dat";
+constexpr char recentFile[] = "/sd/systems/data/_recent.idx";
 
 uint64_t cachedSeq;
 bool seqLoaded;
+std::unordered_map<std::string, RecentInfo> recentCache;
+bool recentCacheLoaded;
 
 bool ensureDir(const char *path) {
     struct stat st{};
@@ -156,6 +159,119 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
                  static_cast<long long>(record.lastRead),
                  static_cast<unsigned long long>(record.readSeq),
                  bookPath.c_str());
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (ok) {
+        if (!recentCacheLoaded) {
+            recentCache = loadRecentIndex();
+            recentCacheLoaded = true;
+        }
+        recentCache[bookPath] = {record.lastRead, record.readSeq};
+        saveRecentIndex(recentCache);
+    }
+    return ok;
+}
+
+bool hasRecentIndex() {
+    struct stat st{};
+    return stat(recentFile, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::unordered_map<std::string, RecentInfo> loadRecentIndex() {
+    std::unordered_map<std::string, RecentInfo> result;
+    FILE *f = std::fopen(recentFile, "rb");
+    if (!f) return result;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        size_t len = std::strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char *t1 = std::strchr(line, '\t');
+        if (!t1) continue;
+        *t1 = '\0';
+        char *t2 = std::strchr(t1 + 1, '\t');
+        if (!t2) continue;
+        *t2 = '\0';
+        const int64_t lastRead = std::strtoll(line, nullptr, 10);
+        const uint64_t readSeq = std::strtoull(t1 + 1, nullptr, 10);
+        const char *bookPath = t2 + 1;
+        if (*bookPath) {
+            result[bookPath] = {lastRead, readSeq};
+        }
+    }
+    std::fclose(f);
+    recentCache = result;
+    recentCacheLoaded = true;
+    return result;
+}
+
+bool saveRecentIndex(const std::unordered_map<std::string, RecentInfo> &index) {
+    if (!ensureDir(systemsDir) || !ensureDir(dataDir)) return false;
+    FILE *f = std::fopen(recentFile, "wb");
+    if (!f) {
+        ESP_LOGW(tag, "Unable to write %s (errno=%d)", recentFile, errno);
+        return false;
+    }
+    for (const auto &kv : index) {
+        std::fprintf(f, "%lld\t%llu\t%s\n",
+                     static_cast<long long>(kv.second.lastRead),
+                     static_cast<unsigned long long>(kv.second.readSeq),
+                     kv.first.c_str());
+    }
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (ok) {
+        recentCache = index;
+        recentCacheLoaded = true;
+    }
+    return ok;
+}
+
+std::unordered_map<std::string, CatalogStamp> loadCatalogCache(const std::string &dirPath) {
+    std::unordered_map<std::string, CatalogStamp> result;
+    const std::string catPath = cacheBasePath("cat:" + dirPath) + ".cat";
+    FILE *f = std::fopen(catPath.c_str(), "rb");
+    if (!f) return result;
+    char line[512];
+    if (!std::fgets(line, sizeof(line), f) || std::strncmp(line, "SCAT1", 5) != 0) {
+        std::fclose(f);
+        return result;
+    }
+    while (std::fgets(line, sizeof(line), f)) {
+        size_t len = std::strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char *t1 = std::strchr(line, '\t');
+        if (!t1) continue;
+        *t1 = '\0';
+        char *t2 = std::strchr(t1 + 1, '\t');
+        if (!t2) continue;
+        *t2 = '\0';
+        const int64_t sz = std::strtoll(line, nullptr, 10);
+        const int64_t mt = std::strtoll(t1 + 1, nullptr, 10);
+        const char *name = t2 + 1;
+        if (*name) {
+            result[name] = {sz, mt};
+        }
+    }
+    std::fclose(f);
+    return result;
+}
+
+bool saveCatalogCache(const std::string &dirPath,
+                      const std::unordered_map<std::string, CatalogStamp> &entries) {
+    if (!ensureDir(systemsDir) || !ensureDir(dataDir)) return false;
+    const std::string catPath = cacheBasePath("cat:" + dirPath) + ".cat";
+    FILE *f = std::fopen(catPath.c_str(), "wb");
+    if (!f) {
+        ESP_LOGW(tag, "Unable to write %s (errno=%d)", catPath.c_str(), errno);
+        return false;
+    }
+    std::fprintf(f, "SCAT1\n");
+    for (const auto &kv : entries) {
+        std::fprintf(f, "%lld\t%lld\t%s\n",
+                     static_cast<long long>(kv.second.size),
+                     static_cast<long long>(kv.second.modified),
+                     kv.first.c_str());
+    }
     const bool ok = !std::ferror(f);
     std::fclose(f);
     return ok;
