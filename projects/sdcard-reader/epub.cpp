@@ -5,8 +5,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <memory>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unordered_map>
 
 namespace epub {
@@ -321,6 +323,8 @@ void Book::close() {
         std::fclose(file_);
         file_ = nullptr;
     }
+    isDir_ = false;
+    baseDir_.clear();
     entries_.clear();
     title_.clear();
     author_.clear();
@@ -328,6 +332,58 @@ void Book::close() {
     spine_.clear();
     toc_.clear();
     totalSpineBytes_ = 0;
+}
+
+bool isEpubPackageDir(const std::string &dirPath) {
+    struct stat st{};
+    if (stat((dirPath + "/META-INF/container.xml").c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        return true;
+    }
+    if (stat((dirPath + "/mimetype").c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        return true;
+    }
+    DIR *dir = opendir(dirPath.c_str());
+    if (!dir) return false;
+    bool found = false;
+    while (auto entry = readdir(dir)) {
+        const char *n = entry->d_name;
+        if (!n || n[0] == '.') continue;
+        const size_t len = std::strlen(n);
+        if (strcasecmp(n, "META-INF") == 0 ||
+            (len > 4 && strcasecmp(n + len - 4, ".opf") == 0)) {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+bool Book::scanPackageDirectory(const std::string &relDir, int depth) {
+    if (depth > 8 || entries_.size() >= 4096) return true;
+    const std::string fullDir = relDir.empty() ? baseDir_ : (baseDir_ + "/" + relDir);
+    DIR *dir = opendir(fullDir.c_str());
+    if (!dir) return false;
+
+    while (auto entry = readdir(dir)) {
+        std::string name(entry->d_name);
+        if (name.empty() || name[0] == '.') continue;
+        const std::string childRel = relDir.empty() ? name : (relDir + "/" + name);
+        const std::string childFull = baseDir_ + "/" + childRel;
+        struct stat st{};
+        if (stat(childFull.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            scanPackageDirectory(childRel, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            if (entries_.size() >= 4096) break;
+            const uint32_t sz = st.st_size > 0
+                                    ? static_cast<uint32_t>(std::min<int64_t>(st.st_size, UINT32_MAX))
+                                    : 0u;
+            entries_.push_back({childRel, 0, sz, sz, 0});
+        }
+    }
+    closedir(dir);
+    return !entries_.empty();
 }
 
 bool Book::parseZipDirectory() {
@@ -392,20 +448,38 @@ bool Book::parseZipDirectory() {
 
         if (!name.empty() && name.back() != '/') {
             std::replace(name.begin(), name.end(), '\\', '/');
-            entries_.push_back({std::move(name), method, compSize, uncompSize, localOff});
+            while (name.size() >= 2 && name[0] == '.' && name[1] == '/') name.erase(0, 2);
+            while (!name.empty() && name[0] == '/') name.erase(0, 1);
+            if (!name.empty()) {
+                entries_.push_back({std::move(name), method, compSize, uncompSize, localOff});
+            }
         }
     }
     return !entries_.empty();
 }
 
 const ZipEntry *Book::findEntry(const std::string &path) const {
+    auto matchName = [&](const std::string &candidate) -> const ZipEntry * {
+        for (const auto &e : entries_) {
+            if (e.name == candidate) return &e;
+        }
+        const std::string low = toLowerAscii(candidate);
+        for (const auto &e : entries_) {
+            if (toLowerAscii(e.name) == low) return &e;
+        }
+        return nullptr;
+    };
+
     const std::string clean = resolveRelativePath("", path);
-    for (const auto &e : entries_) {
-        if (e.name == clean) return &e;
-    }
-    const std::string low = toLowerAscii(clean);
-    for (const auto &e : entries_) {
-        if (toLowerAscii(e.name) == low) return &e;
+    if (const ZipEntry *e = matchName(clean)) return e;
+
+    // Fallback: match raw path (e.g. if archive stored literal %20 instead of decoded spaces).
+    std::string raw = stripFragmentAndQuery(path);
+    std::replace(raw.begin(), raw.end(), '\\', '/');
+    while (raw.size() >= 2 && raw[0] == '.' && raw[1] == '/') raw.erase(0, 2);
+    while (!raw.empty() && raw[0] == '/') raw.erase(0, 1);
+    if (raw != clean) {
+        if (const ZipEntry *e = matchName(raw)) return e;
     }
     return nullptr;
 }
@@ -413,9 +487,22 @@ const ZipEntry *Book::findEntry(const std::string &path) const {
 bool Book::readEntry(const std::string &entryPath, std::vector<uint8_t> &out,
                      size_t maxBytes) const {
     out.clear();
-    if (!file_) return false;
+    if (!file_ && !isDir_) return false;
     const ZipEntry *e = findEntry(entryPath);
     if (!e || e->uncompSize > maxBytes || e->compSize > maxBytes) return false;
+
+    if (isDir_) {
+        const std::string fullPath = baseDir_ + "/" + e->name;
+        FILE *f = std::fopen(fullPath.c_str(), "rb");
+        if (!f) return false;
+        out.resize(e->uncompSize);
+        const bool ok = (e->uncompSize == 0) ||
+                        (std::fread(out.data(), 1, e->uncompSize, f) == e->uncompSize);
+        std::fclose(f);
+        if (!ok) out.clear();
+        return ok;
+    }
+
     if (e->method != 0 && e->method != 8) return false;
 
     if (std::fseek(file_, static_cast<long>(e->localHeaderOffset), SEEK_SET) != 0) return false;
@@ -518,6 +605,7 @@ bool Book::parseOpf(const std::string &opfPath, std::string &ncxPath, std::strin
     };
     std::unordered_map<std::string, ManifestItem> manifest;
     std::vector<std::string> spineIdrefs;
+    std::vector<std::string> nonLinearIdrefs;
     std::string metaCoverId;
     std::string spineTocId;
 
@@ -600,8 +688,9 @@ bool Book::parseOpf(const std::string &opfPath, std::string &ncxPath, std::strin
         } else if (!isClose && name == "itemref") {
             const std::string idref = getAttr(tag, "idref");
             const std::string linear = toLowerAscii(getAttr(tag, "linear"));
-            if (!idref.empty() && linear != "no") {
-                spineIdrefs.push_back(idref);
+            if (!idref.empty()) {
+                if (linear != "no") spineIdrefs.push_back(idref);
+                else nonLinearIdrefs.push_back(idref);
             }
         }
     }
@@ -620,6 +709,10 @@ bool Book::parseOpf(const std::string &opfPath, std::string &ncxPath, std::strin
     if (!spineTocId.empty()) {
         auto it = manifest.find(spineTocId);
         if (it != manifest.end()) ncxPath = it->second.path;
+    }
+
+    if (spineIdrefs.empty() && !nonLinearIdrefs.empty()) {
+        spineIdrefs = nonLinearIdrefs;
     }
 
     spine_.clear();
@@ -853,12 +946,24 @@ void Book::finalizeToc() {
 
 bool Book::open(const std::string &filePath) {
     close();
-    file_ = std::fopen(filePath.c_str(), "rb");
-    if (!file_) return false;
+    struct stat st{};
+    if (stat(filePath.c_str(), &st) != 0) return false;
 
-    if (!parseZipDirectory()) {
-        close();
-        return false;
+    if (S_ISDIR(st.st_mode)) {
+        isDir_ = true;
+        baseDir_ = filePath;
+        while (baseDir_.size() > 1 && baseDir_.back() == '/') baseDir_.pop_back();
+        if (!scanPackageDirectory("", 0)) {
+            close();
+            return false;
+        }
+    } else {
+        file_ = std::fopen(filePath.c_str(), "rb");
+        if (!file_) return false;
+        if (!parseZipDirectory()) {
+            close();
+            return false;
+        }
     }
 
     std::string opfPath;

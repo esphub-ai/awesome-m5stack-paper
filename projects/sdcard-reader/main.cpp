@@ -568,13 +568,29 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     while (auto entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
-        if (entry->d_type == DT_DIR) {
-            files.push_back({name + "/", true, false, 0, 0, 0, 0});
+        const std::string full = directory + "/" + name;
+        bool isDir = (entry->d_type == DT_DIR);
+        struct stat st{};
+        bool haveStat = false;
+        if (entry->d_type == DT_UNKNOWN) {
+            if (stat(full.c_str(), &st) == 0) {
+                haveStat = true;
+                isDir = S_ISDIR(st.st_mode);
+            }
+        }
+        if (isDir) {
+            // macOS / Apple Books exports .epub as an unpacked directory bundle.
+            if (hasExtension(name, ".epub") && epub::isEpubPackageDir(full)) {
+                if (!haveStat) stat(full.c_str(), &st);
+                const storage::BookRecord rec = storage::loadRecord(full);
+                files.push_back({std::move(name), false, true, st.st_size, st.st_mtime,
+                                 rec.lastRead, rec.readSeq});
+            } else {
+                files.push_back({name + "/", true, false, 0, 0, 0, 0});
+            }
         } else if (hasExtension(name, ".txt") || hasExtension(name, ".epub")) {
             const bool isEpub = hasExtension(name, ".epub");
-            const std::string full = directory + "/" + name;
-            struct stat st{};
-            stat(full.c_str(), &st);
+            if (!haveStat) stat(full.c_str(), &st);
             const storage::BookRecord rec = storage::loadRecord(full);
             files.push_back({std::move(name), false, isEpub, st.st_size, st.st_mtime,
                              rec.lastRead, rec.readSeq});
@@ -871,7 +887,12 @@ void openBook(const std::string &file) {
                                saved.modified == fileInfo.st_mtime && saved.offset >= 0;
 
     if (hasExtension(path, ".epub")) {
-        if (!epubBook.open(path)) { errorPage(Issue::file); return; }
+        ESP_LOGI("reader", "Opening EPUB %s", path.c_str());
+        if (!epubBook.open(path)) {
+            ESP_LOGW("reader", "Failed to open EPUB %s", path.c_str());
+            errorPage(Issue::file);
+            return;
+        }
         isEpubBook = true;
         tocPage = 0;
         size_t targetCh = (fileUnchanged && saved.chapter < epubBook.spine().size())
@@ -1315,7 +1336,8 @@ void wake() {
             return;
         }
         struct stat st{};
-        if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        if (stat(path.c_str(), &st) == 0 &&
+            (S_ISREG(st.st_mode) || (S_ISDIR(st.st_mode) && hasExtension(path, ".epub")))) {
             openBook(path);
         } else {
             directory = storage::booksDir;

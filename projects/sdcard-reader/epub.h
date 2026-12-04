@@ -39,10 +39,10 @@ public:
     Book(const Book &) = delete;
     Book &operator=(const Book &) = delete;
 
-    // Open an .epub archive, parse its ZIP directory, OPF metadata/spine, cover path, and TOC.
+    // Open an .epub archive (or unpacked .epub directory package), parse OPF/cover/TOC.
     bool open(const std::string &filePath);
     void close();
-    bool isOpen() const { return file_ != nullptr; }
+    bool isOpen() const { return file_ != nullptr || isDir_; }
 
     const std::string &title() const { return title_; }
     const std::string &author() const { return author_; }
@@ -63,6 +63,7 @@ public:
 
 private:
     bool parseZipDirectory();
+    bool scanPackageDirectory(const std::string &relDir, int depth);
     const ZipEntry *findEntry(const std::string &path) const;
     bool parseContainer(std::string &opfPath) const;
     bool parseOpf(const std::string &opfPath, std::string &ncxPath, std::string &navPath);
@@ -73,6 +74,8 @@ private:
     int findSpineIndex(const std::string &resolvedPath) const;
 
     FILE *file_ = nullptr;
+    bool isDir_ = false;
+    std::string baseDir_;
     std::vector<ZipEntry> entries_;
     std::string title_;
     std::string author_;
@@ -81,6 +84,9 @@ private:
     std::vector<TocItem> toc_;
     uint64_t totalSpineBytes_ = 0;
 };
+
+// Quick check for unpacked .epub directory bundles (e.g. exported by Apple Books on macOS).
+bool isEpubPackageDir(const std::string &dirPath);
 
 // Lightweight helper for bookshelf scanning: quickly extract title + cover bytes from an EPUB.
 bool extractMetadataAndCover(const std::string &filePath, std::string &outTitle,
