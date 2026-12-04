@@ -281,13 +281,19 @@ void testEpub(const std::string &tmpDir) {
         {"OEBPS/ch2.xhtml", ch2Deflate, 8, static_cast<uint32_t>(ch2Plain.size())},
     });
     const std::string epubPath = tmpDir + "/sample.epub";
+    const std::string tocCachePath = tmpDir + "/sample.toc";
     writeFile(epubPath, zipBytes.data(), zipBytes.size());
 
     epub::Book book;
-    assert(book.open(epubPath));
+    assert(book.open(epubPath, tocCachePath));
     assert(book.title() == "Test & Book");
     assert(book.spine().size() == 2);
     assert(book.toc().size() == 2);
+
+    struct stat epubSt{};
+    assert(stat(epubPath.c_str(), &epubSt) == 0);
+    assert(epub::hasValidTocCache(tocCachePath, epubSt.st_size, epubSt.st_mtime));
+    assert(!epub::hasValidTocCache(tocCachePath, epubSt.st_size + 1, epubSt.st_mtime));
 
     std::string text1, text2;
     assert(book.loadChapterText(0, text1));
@@ -301,6 +307,25 @@ void testEpub(const std::string &tmpDir) {
     assert(cov.size() == 32);
     book.close();
     assert(!book.isOpen());
+
+    // Reopen strictly from the saved TOC/spine cache and verify identical metadata + chapter reads.
+    assert(book.open(epubPath, tocCachePath));
+    assert(book.title() == "Test & Book");
+    assert(book.spine().size() == 2);
+    assert(book.toc().size() == 2);
+    assert(book.toc()[0].title == "One");
+    assert(book.toc()[1].title == "Two");
+    assert(book.loadChapterText(1, text2));
+    assert(text2.find("Deflated") != std::string::npos);
+    book.close();
+
+    // Corrupt TOC cache file must fall back cleanly to full EPUB parsing without UB/leak.
+    writeFile(tocCachePath, "ETOC\x01\x00\x00\x00" "bad", 11);
+    assert(!epub::hasValidTocCache(tocCachePath, epubSt.st_size, epubSt.st_mtime));
+    assert(book.open(epubPath, tocCachePath));
+    assert(book.title() == "Test & Book");
+    assert(epub::hasValidTocCache(tocCachePath, epubSt.st_size, epubSt.st_mtime));
+    book.close();
 
     // Corrupt deflate stream must fail cleanly without crash/leak/UB.
     const std::vector<uint8_t> badZip = makeZip({

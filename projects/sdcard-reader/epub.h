@@ -39,8 +39,9 @@ public:
     Book(const Book &) = delete;
     Book &operator=(const Book &) = delete;
 
-    // Open an .epub archive (or unpacked .epub directory package), parse OPF/cover/TOC.
-    bool open(const std::string &filePath);
+    // Open an .epub archive (or unpacked .epub directory package), using optional SD TOC/spine cache.
+    bool open(const std::string &filePath, const std::string &tocCachePath = {});
+    bool saveTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime) const;
     void close();
     bool isOpen() const { return file_ != nullptr || isDir_; }
 
@@ -62,6 +63,7 @@ public:
     bool readCover(std::vector<uint8_t> &outBytes, size_t maxBytes = 2 * 1024 * 1024) const;
 
 private:
+    bool loadTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime);
     bool parseZipDirectory();
     bool scanPackageDirectory(const std::string &relDir, int depth);
     const ZipEntry *findEntry(const std::string &path) const;
@@ -86,6 +88,9 @@ private:
 
 // Quick check for unpacked .epub directory bundles (e.g. exported by Apple Books on macOS).
 bool isEpubPackageDir(const std::string &dirPath);
+
+// Fast header check for a valid cached EPUB TOC/spine file matching (fileSize, fileMtime).
+bool hasValidTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime);
 
 // Lightweight helper for bookshelf scanning: quickly extract title + cover bytes from an EPUB.
 bool extractMetadataAndCover(const std::string &filePath, std::string &outTitle,

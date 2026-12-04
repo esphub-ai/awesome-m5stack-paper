@@ -187,7 +187,11 @@ bool mountCard() {
     slot.gpio_cs = GPIO_NUM_47;
     esp_vfs_fat_sdmmc_mount_config_t config{};
     config.max_files = 8;
-    if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
+    if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) {
+        // Retry once after a brief delay (recovers SD cards left mid-transfer across SW resets).
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
+    }
     storage::ensureDirectories();
     refreshFontInventory();
     if (!customFontBuf) applySelectedFont();
@@ -591,6 +595,117 @@ void sortShelfEntries() {
     });
 }
 
+void mapTouch(int &x, int &y);
+
+bool inSkipButton(int x, int y) {
+    const int top = height - 128;
+    return x >= margin && x < width - margin && y >= top && y < top + 72;
+}
+
+bool skipButtonTapped() {
+    lgfx::touch_point_t t{};
+    if (touchPanel.getTouchRaw(&t, 1) <= 0) return false;
+    int tx = t.x, ty = t.y;
+    mapTouch(tx, ty);
+    return inSkipButton(tx, ty);
+}
+
+void drawCacheLoadingScreen(size_t done, size_t total, const std::string &currentName) {
+    beginPage();
+    panel::drawStatusBar(paper, width, status::read(), panelText);
+    const int centerY = panel::statusBarHeight + (height - panel::statusBarHeight - 128) / 2 - 70;
+    centered("正在建立书库缓存...", centerY);
+
+    const int barX = margin + 16;
+    const int barW = width - 2 * barX;
+    const int barY = centerY + 54;
+    constexpr int barH = 22;
+    epd_draw_rect({barX, barY, barW, barH}, 0x20, paper);
+    if (total > 0 && done > 0) {
+        const int fillW = static_cast<int>((static_cast<uint64_t>(barW - 4) * done) / total);
+        if (fillW > 0) {
+            epd_fill_rect({barX + 2, barY + 2, std::min(barW - 4, fillW), barH - 4}, 0x20, paper);
+        }
+    }
+
+    char countBuf[48];
+    std::snprintf(countBuf, sizeof(countBuf), "%u / %u",
+                  static_cast<unsigned>(done), static_cast<unsigned>(total));
+    centered(countBuf, barY + 38);
+
+    if (!currentName.empty()) {
+        centered(truncateText(stripName(currentName), width - 2 * margin), barY + 80);
+    }
+    button("跳过", height - 128);
+}
+
+bool warmMissingBookCaches() {
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if ((i % 16) == 0) {
+            esp_task_wdt_reset();
+            vTaskDelay(1);
+        }
+        const auto &e = files[i];
+        if (!e.isEpub) continue;
+        const std::string full = directory + "/" + e.name;
+        const std::string tocPath = storage::cacheBasePath(full) + ".toc";
+        if (!cover::hasValidDiskCache(full, e.size, e.modified) ||
+            !epub::hasValidTocCache(tocPath, e.size, e.modified)) {
+            missing.push_back(i);
+        }
+    }
+    if (missing.empty()) return false;
+
+    ESP_LOGI("reader", "Building SD cover/TOC cache for %u/%u books (dram=%lu psram=%lu)",
+             static_cast<unsigned>(missing.size()), static_cast<unsigned>(files.size()),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+
+    drawCacheLoadingScreen(0, missing.size(), files[missing[0]].name);
+    refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered);
+    TickType_t lastUiTick = xTaskGetTickCount();
+
+    size_t built = 0;
+    for (size_t k = 0; k < missing.size(); ++k) {
+        esp_task_wdt_reset();
+        vTaskDelay(1);
+        if (skipButtonTapped()) {
+            ESP_LOGI("reader", "Cache build skipped at %u/%u",
+                     static_cast<unsigned>(k), static_cast<unsigned>(missing.size()));
+            break;
+        }
+        const auto &e = files[missing[k]];
+        const std::string full = directory + "/" + e.name;
+        const std::string tocPath = storage::cacheBasePath(full) + ".toc";
+        const bool needCover = !cover::hasValidDiskCache(full, e.size, e.modified);
+
+        epub::Book b;
+        if (b.open(full, tocPath)) {
+            if (needCover) {
+                cover::buildDiskCacheFromBook(full, e.size, e.modified, b);
+            }
+            b.close();
+        }
+        ++built;
+
+        const TickType_t now = xTaskGetTickCount();
+        if (built == missing.size() || (built % 3) == 0 ||
+            now - lastUiTick >= pdMS_TO_TICKS(1500)) {
+            const std::string &nextName =
+                (k + 1 < missing.size()) ? files[missing[k + 1]].name : e.name;
+            drawCacheLoadingScreen(built, missing.size(), nextName);
+            refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered);
+            lastUiTick = xTaskGetTickCount();
+        }
+    }
+    ESP_LOGI("reader", "SD cache build done %u/%u (dram=%lu psram=%lu)",
+             static_cast<unsigned>(built), static_cast<unsigned>(missing.size()),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    return true;
+}
+
 void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::normal) {
     files.clear();
     shelfPage = 0;
@@ -643,8 +758,9 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         errorPage(Issue::empty, update);
         return;
     }
+    const bool builtCaches = warmMissingBookCaches();
     shelfPage = std::min(requestedPage, (files.size()-1)/pageItems());
-    shelf(update);
+    shelf(builtCaches ? papers3::Update::clean : update);
 }
 
 void closeBook() {
@@ -888,7 +1004,8 @@ void openBook(const std::string &file,
 
     if (hasExtension(path, ".epub")) {
         ESP_LOGI("reader", "Opening EPUB %s", path.c_str());
-        if (!epubBook.open(path)) {
+        const std::string tocCachePath = storage::cacheBasePath(path) + ".toc";
+        if (!epubBook.open(path, tocCachePath)) {
             ESP_LOGW("reader", "Failed to open EPUB %s", path.c_str());
             errorPage(Issue::file, update);
             return;
