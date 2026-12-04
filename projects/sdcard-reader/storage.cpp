@@ -36,15 +36,7 @@ void ensureDir(const char *path) {
 }
 
 std::string recordPathFor(const std::string &bookPath) {
-    unsigned char digest[32]{};
-    mbedtls_sha256(reinterpret_cast<const unsigned char *>(bookPath.data()),
-                   bookPath.size(), digest, 0);
-    char name[48];
-    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x.dat",
-                  dataDir,
-                  digest[0], digest[1], digest[2], digest[3],
-                  digest[4], digest[5], digest[6], digest[7]);
-    return name;
+    return cacheBasePath(bookPath) + ".dat";
 }
 
 uint64_t nextReadSeq() {
@@ -73,6 +65,18 @@ void ensureDirectories() {
     ensureDir(dataDir);
 }
 
+std::string cacheBasePath(const std::string &bookPath) {
+    unsigned char digest[32]{};
+    mbedtls_sha256(reinterpret_cast<const unsigned char *>(bookPath.data()),
+                   bookPath.size(), digest, 0);
+    char name[48];
+    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x",
+                  dataDir,
+                  digest[0], digest[1], digest[2], digest[3],
+                  digest[4], digest[5], digest[6], digest[7]);
+    return name;
+}
+
 BookRecord loadRecord(const std::string &bookPath) {
     BookRecord rec{};
     const std::string filePath = recordPathFor(bookPath);
@@ -86,7 +90,9 @@ BookRecord loadRecord(const std::string &bookPath) {
         *eq = '\0';
         const char *key = line;
         const char *val = eq + 1;
-        if (std::strcmp(key, "page") == 0) {
+        if (std::strcmp(key, "chapter") == 0) {
+            rec.chapter = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (std::strcmp(key, "page") == 0) {
             rec.page = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
         } else if (std::strcmp(key, "offset") == 0) {
             rec.offset = std::strtol(val, nullptr, 10);
@@ -123,7 +129,8 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
         return false;
     }
     std::fprintf(f,
-                 "page=%lu\noffset=%ld\nsize=%lld\nmtime=%lld\nlast_read=%lld\nseq=%llu\npath=%s\n",
+                 "chapter=%lu\npage=%lu\noffset=%ld\nsize=%lld\nmtime=%lld\nlast_read=%lld\nseq=%llu\npath=%s\n",
+                 static_cast<unsigned long>(record.chapter),
                  static_cast<unsigned long>(record.page),
                  record.offset,
                  static_cast<long long>(record.size),
@@ -136,10 +143,32 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
     return ok;
 }
 
-uint8_t *loadCustomFont(size_t *outSize) {
-    if (outSize) *outSize = 0;
+namespace {
+bool quickCheckFontFile(const std::string &fullPath, size_t size) {
+    if (size < 16 || size > maxFontBytes) return false;
+    FILE *f = std::fopen(fullPath.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[16]{};
+    const bool ok = std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
+    std::fclose(f);
+    if (!ok) return false;
+
+    if (std::memcmp(hdr, "RFNT", 4) == 0) {
+        if (hdr[4] != 2) return false;
+        uint32_t count = 0;
+        std::memcpy(&count, hdr + 12, 4);
+        return count > 0 && count <= 100000 && 16u + static_cast<size_t>(count) * 12u <= size;
+    }
+    uint32_t count = 0;
+    std::memcpy(&count, hdr, 4);
+    return count > 0 && count <= 100000 && 4u + static_cast<size_t>(count) * 363u == size;
+}
+} // namespace
+
+std::vector<std::string> listCustomFonts() {
+    std::vector<std::string> result;
     DIR *dir = opendir(fontsDir);
-    if (!dir) return nullptr;
+    if (!dir) return result;
 
     std::vector<std::string> candidates;
     while (auto entry = readdir(dir)) {
@@ -150,35 +179,59 @@ uint8_t *loadCustomFont(size_t *outSize) {
         }
     }
     closedir(dir);
-    std::sort(candidates.begin(), candidates.end());
+    std::sort(candidates.begin(), candidates.end(), [](const std::string &a, const std::string &b) {
+        return strcasecmp(a.c_str(), b.c_str()) < 0;
+    });
 
-    for (const auto &name : candidates) {
+    for (auto &name : candidates) {
         const std::string fullPath = std::string(fontsDir) + "/" + name;
         struct stat st{};
         if (stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        const size_t size = static_cast<size_t>(st.st_size);
-        if (size < 16 || size > maxFontBytes) continue;
+        if (quickCheckFontFile(fullPath, static_cast<size_t>(st.st_size))) {
+            result.push_back(std::move(name));
+        }
+    }
+    return result;
+}
 
-        FILE *f = std::fopen(fullPath.c_str(), "rb");
-        if (!f) continue;
-        auto *buf = static_cast<uint8_t *>(
-            heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-        if (!buf) {
-            std::fclose(f);
-            ESP_LOGW(tag, "Out of PSRAM while loading font %s", fullPath.c_str());
-            return nullptr;
-        }
-        const bool readOk = std::fread(buf, 1, size, f) == size;
+uint8_t *loadCustomFontByName(const std::string &filename, size_t *outSize) {
+    if (outSize) *outSize = 0;
+    if (filename.empty() || filename.find('/') != std::string::npos ||
+        filename.find("..") != std::string::npos) {
+        return nullptr;
+    }
+    const std::string fullPath = std::string(fontsDir) + "/" + filename;
+    struct stat st{};
+    if (stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return nullptr;
+    const size_t size = static_cast<size_t>(st.st_size);
+    if (size < 16 || size > maxFontBytes) return nullptr;
+
+    FILE *f = std::fopen(fullPath.c_str(), "rb");
+    if (!f) return nullptr;
+    auto *buf = static_cast<uint8_t *>(
+        heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!buf) {
         std::fclose(f);
-        if (!readOk || !font::validateBuffer(buf, size)) {
-            heap_caps_free(buf);
-            ESP_LOGW(tag, "Skipping invalid font pack %s", fullPath.c_str());
-            continue;
-        }
-        if (outSize) *outSize = size;
-        ESP_LOGI(tag, "Loaded custom font %s (%lu bytes)", fullPath.c_str(),
-                 static_cast<unsigned long>(size));
-        return buf;
+        ESP_LOGW(tag, "Out of PSRAM while loading font %s", fullPath.c_str());
+        return nullptr;
+    }
+    const bool readOk = std::fread(buf, 1, size, f) == size;
+    std::fclose(f);
+    if (!readOk || !font::validateBuffer(buf, size)) {
+        heap_caps_free(buf);
+        ESP_LOGW(tag, "Skipping invalid font pack %s", fullPath.c_str());
+        return nullptr;
+    }
+    if (outSize) *outSize = size;
+    ESP_LOGI(tag, "Loaded custom font %s (%lu bytes)", fullPath.c_str(),
+             static_cast<unsigned long>(size));
+    return buf;
+}
+
+uint8_t *loadCustomFont(size_t *outSize) {
+    if (outSize) *outSize = 0;
+    for (const auto &name : listCustomFonts()) {
+        if (uint8_t *buf = loadCustomFontByName(name, outSize)) return buf;
     }
     return nullptr;
 }

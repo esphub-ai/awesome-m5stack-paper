@@ -24,6 +24,8 @@ inline uint32_t readU32(const uint8_t *p) {
 }
 
 constexpr int maxDecodeDim = 64;
+// Single-threaded render buffer kept off the FreeRTOS task stack (4 KB).
+uint8_t s_decodeBitmap[maxDecodeDim * maxDecodeDim];
 
 // Decode a glyph's tight bitmap into out[width * height] with values 0..15.
 void decodeBitmap(const Glyph &g, bool applyLegacyLut, uint8_t *out) {
@@ -266,8 +268,7 @@ void drawScaled(const Glyph &g, int penX, int cellY, int targetSize, bool applyL
     }
     if (g.width > maxDecodeDim || g.height > maxDecodeDim) return;
 
-    uint8_t bitmap[maxDecodeDim * maxDecodeDim];
-    decodeBitmap(g, applyLegacyLut, bitmap);
+    decodeBitmap(g, applyLegacyLut, s_decodeBitmap);
 
     const float scale = static_cast<float>(targetSize) / static_cast<float>(g.nominalSize);
     const int dstW = std::max(1, static_cast<int>(std::ceil(g.width * scale)));
@@ -282,7 +283,7 @@ void drawScaled(const Glyph &g, int penX, int cellY, int targetSize, bool applyL
         const float fy = (dy + 0.5f) / scale - 0.5f;
         for (int dx = 0; dx < dstW; ++dx) {
             const float fx = (dx + 0.5f) / scale - 0.5f;
-            const float raw = sampleBicubic(bitmap, g.width, g.height, fx, fy);
+            const float raw = sampleBicubic(s_decodeBitmap, g.width, g.height, fx, fy);
             int level = 15;
             if (upscaling) {
                 const float t = std::clamp((raw - edgeLo) / (edgeHi - edgeLo), 0.0f, 1.0f);
@@ -305,13 +306,12 @@ void drawScaledCentered(const Glyph &g, int boxX, int boxY, int boxW, int boxH,
         return;
     }
 
-    uint8_t bitmap[maxDecodeDim * maxDecodeDim];
-    decodeBitmap(g, false, bitmap);
+    decodeBitmap(g, false, s_decodeBitmap);
 
     int minX = g.width, maxX = -1, minY = g.height, maxY = -1;
     for (int j = 0; j < g.height; ++j) {
         for (int i = 0; i < g.width; ++i) {
-            if (bitmap[j * g.width + i] < 14) {
+            if (s_decodeBitmap[j * g.width + i] < 14) {
                 minX = std::min(minX, i);
                 maxX = std::max(maxX, i);
                 minY = std::min(minY, j);
@@ -333,7 +333,7 @@ void drawScaledCentered(const Glyph &g, int boxX, int boxY, int boxW, int boxH,
         const float fy = static_cast<float>(minY) + ((dy + 0.5f) * 100.0f) / scalePct - 0.5f;
         for (int dx = 0; dx < dstW; ++dx) {
             const float fx = static_cast<float>(minX) + ((dx + 0.5f) * 100.0f) / scalePct - 0.5f;
-            const float raw = sampleBicubic(bitmap, g.width, g.height, fx, fy);
+            const float raw = sampleBicubic(s_decodeBitmap, g.width, g.height, fx, fy);
             const float t = std::clamp((raw - edgeLo) / (edgeHi - edgeLo), 0.0f, 1.0f);
             const float sharp = t * t * (3.0f - 2.0f * t) * 15.0f;
             const int level = std::clamp(static_cast<int>(std::lround(sharp)), 0, 15);

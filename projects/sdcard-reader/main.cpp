@@ -4,6 +4,8 @@
 #include "driver/gpio.h"
 #include "papers3_refresh.h"
 #include "eh_agent.h"
+#include "cover.h"
+#include "epub.h"
 #include "fast_test.h"
 #include "font.h"
 #include "orientation.h"
@@ -16,10 +18,13 @@
 #include "driver/sdspi_host.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
 #include <dirent.h>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <sys/stat.h>
 #include "nvs.h"
 #include "mbedtls/sha256.h"
@@ -48,14 +53,26 @@ font::Pack uiAsciiPack;
 font::Pack customFontPack;
 uint8_t *customFontBuf;
 bool hasCustomFont;
+std::string selectedFontFile;
+std::vector<std::string> availableFontFiles;
+std::vector<std::string> fontDisplayLabels{"默认（霞鹜文楷）"};
+size_t fontPage;
 typeset::ReadingStyle readingStyle{};
 int currentProgressPermille;
 sdmmc_card_t *card;
 bool busReady;
 FILE *book;
+bool isEpubBook;
+epub::Book epubBook;
+size_t epubChapter;
+std::string epubChapterText;
+size_t tocPage;
 struct ShelfEntry {
     std::string name;
     bool isDir;
+    bool isEpub;
+    int64_t size;
+    int64_t modified;
     int64_t lastRead;
     uint64_t readSeq;
 };
@@ -73,7 +90,13 @@ struct LegacyProgress {
     long offset;
     int64_t size, modified;
 };
+struct LegacyNvsBookmark {
+    uint32_t page;
+    long offset;
+    int64_t size, modified;
+};
 struct Bookmark {
+    uint32_t chapter;
     uint32_t page;
     long offset;
     int64_t size, modified;
@@ -89,6 +112,71 @@ bool sleeping;
 bool rotationLocked;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
+
+void closeBook();
+
+std::string stripFontExt(const std::string &name) {
+    if (name.size() > 4 && !strcasecmp(name.c_str() + name.size() - 4, ".bin")) {
+        return name.substr(0, name.size() - 4);
+    }
+    return name;
+}
+
+void freeCustomFontBuffer() {
+    hasCustomFont = false;
+    if (customFontBuf) {
+        heap_caps_free(customFontBuf);
+        customFontBuf = nullptr;
+    }
+}
+
+void refreshFontInventory() {
+    availableFontFiles = storage::listCustomFonts();
+    fontDisplayLabels.clear();
+    fontDisplayLabels.push_back("默认（霞鹜文楷）");
+    for (const auto &f : availableFontFiles) {
+        fontDisplayLabels.push_back(stripFontExt(f));
+    }
+}
+
+void applySelectedFont() {
+    freeCustomFontBuffer();
+    if (selectedFontFile.empty() || !card) return;
+    size_t customSize = 0;
+    customFontBuf = storage::loadCustomFontByName(selectedFontFile, &customSize);
+    if (!customFontBuf) return;
+    if (font::initPack(customFontBuf, customSize, customFontPack)) {
+        hasCustomFont = true;
+    } else {
+        freeCustomFontBuffer();
+    }
+}
+
+size_t activeFontIndex() {
+    if (!hasCustomFont || selectedFontFile.empty()) return 0;
+    for (size_t i = 0; i < availableFontFiles.size(); ++i) {
+        if (availableFontFiles[i] == selectedFontFile) return i + 1;
+    }
+    return 0;
+}
+
+std::string activeFontShortLabel() {
+    if (!hasCustomFont || selectedFontFile.empty()) return "文楷";
+    return stripFontExt(selectedFontFile);
+}
+
+void unmountCard(bool freeCustomFont = true) {
+    closeBook();
+    if (freeCustomFont) {
+        freeCustomFontBuffer();
+        availableFontFiles.clear();
+        fontDisplayLabels.assign(1, "默认（霞鹜文楷）");
+    }
+    if (card) {
+        esp_vfs_fat_sdcard_unmount("/sd", card);
+        card = nullptr;
+    }
+}
 
 bool mountCard() {
     if (card) return true;
@@ -110,18 +198,8 @@ bool mountCard() {
     config.max_files = 8;
     if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
     storage::ensureDirectories();
-    if (!customFontBuf) {
-        size_t customSize = 0;
-        customFontBuf = storage::loadCustomFont(&customSize);
-        if (customFontBuf) {
-            if (font::initPack(customFontBuf, customSize, customFontPack)) {
-                hasCustomFont = true;
-            } else {
-                heap_caps_free(customFontBuf);
-                customFontBuf = nullptr;
-            }
-        }
-    }
+    refreshFontInventory();
+    if (!customFontBuf) applySelectedFont();
     return true;
 }
 
@@ -261,10 +339,15 @@ void button(const std::string &text, int y) {
     centered(text, y+21);
 }
 
+bool hasExtension(const std::string &name, const char *ext) {
+    const size_t elen = std::strlen(ext);
+    return name.size() > elen && !strcasecmp(name.c_str() + name.size() - elen, ext);
+}
+
 std::string stripName(const std::string &entry) {
     if (!entry.empty() && entry.back() == '/') return entry.substr(0, entry.size() - 1);
-    if (entry.size() > 4 && !strcasecmp(entry.c_str() + entry.size() - 4, ".txt"))
-        return entry.substr(0, entry.size() - 4);
+    if (hasExtension(entry, ".txt")) return entry.substr(0, entry.size() - 4);
+    if (hasExtension(entry, ".epub")) return entry.substr(0, entry.size() - 5);
     return entry;
 }
 
@@ -343,7 +426,7 @@ void drawErrorContent(const status::Snapshot &snap) {
     centered("!", top+13);
     centered(issue == Issue::card ? "无法读取 SD 卡" :
              issue == Issue::empty ?
-             (directory == storage::booksDir ? "books 目录没有 TXT 文件" : "此目录没有 TXT 文件") :
+             (directory == storage::booksDir ? "books 目录没有电子书" : "此目录没有电子书") :
              "文件读取失败", top+92);
     button(issue == Issue::empty && directory != storage::booksDir ? "返回上一级" : "重新读取", top+174);
     if (issue == Issue::file) button("返回目录", top+270);
@@ -359,9 +442,8 @@ void errorPage(Issue which, papers3::Update update = papers3::Update::normal) {
 }
 
 void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
-                  const std::string &entry) {
-    const bool isDir = !entry.empty() && entry.back() == '/';
-    const std::string title = stripName(entry);
+                  const ShelfEntry &entry) {
+    std::string title = stripName(entry.name);
     const int titleY = cy + cellH - 34;
     const int availH = cellH - 42;
     int coverW = std::min(cellW - 14, (availH * 72) / 100);
@@ -371,34 +453,59 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
     const int coverX = cx + (cellW - coverW) / 2;
     const int coverY = cy + (availH - coverH) / 2;
 
-    const font::Glyph bigGlyph = lookupCoverGlyph(firstCoverCodepoint(title));
-    const int scalePct = landscape ? 195 : 245;
+    bool drewRealCover = false;
+    if (entry.isEpub) {
+        cover::Thumbnail thumb{};
+        if (cover::loadOrBuildEpubCover(directory + "/" + entry.name, entry.size, entry.modified, thumb)) {
+            if (!thumb.title.empty()) title = thumb.title;
+            if (thumb.hasImage()) {
+                epd_fill_rect({coverX + 4, coverY + 4, coverW, coverH}, 0xb0, paper);
+                epd_fill_rect({coverX, coverY, coverW, coverH}, 0xff, paper);
+                cover::drawThumbnail(paper, coverX + 1, coverY + 1, coverW - 2, coverH - 2, thumb);
+                epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
+                drewRealCover = true;
+            }
+        }
+    }
 
-    if (isDir) {
-        const int tabW = (coverW * 42) / 100;
-        const int tabH = 14;
-        // Folder shadow & silhouette.
-        epd_fill_rect({coverX + 3, coverY + tabH + 3, coverW, coverH - tabH}, 0xb0, paper);
-        epd_fill_rect({coverX, coverY, tabW, tabH + 2}, 0xd0, paper);
-        epd_draw_rect({coverX, coverY, tabW, tabH + 2}, 0x30, paper);
-        epd_fill_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0xe0, paper);
-        epd_draw_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0x20, paper);
-        epd_draw_hline(coverX + 1, coverY + tabH, tabW - 2, 0xe0, paper);
-        font::drawScaledCentered(bigGlyph, coverX, coverY + tabH, coverW, coverH - tabH,
-                                 scalePct, plotPaperPixel, nullptr);
-    } else {
-        // Book cover shadow, spine band, inner frame, and large first character.
-        constexpr int spineW = 14;
-        epd_fill_rect({coverX + 4, coverY + 4, coverW, coverH}, 0xb0, paper);
-        epd_fill_rect({coverX, coverY, coverW, coverH}, 0xff, paper);
-        epd_fill_rect({coverX + 1, coverY + 1, spineW, coverH - 2}, 0xe0, paper);
-        epd_draw_vline(coverX + spineW, coverY + 1, coverH - 2, 0x60, paper);
-        epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
-        epd_draw_rect({coverX + spineW + 8, coverY + 10,
-                       coverW - spineW - 16, coverH - 20}, 0xb0, paper);
-        font::drawScaledCentered(bigGlyph, coverX + spineW + 8, coverY + 10,
-                                 coverW - spineW - 16, coverH - 20, scalePct,
-                                 plotPaperPixel, nullptr);
+    if (!drewRealCover) {
+        const font::Glyph bigGlyph = lookupCoverGlyph(firstCoverCodepoint(title));
+        const int scalePct = landscape ? 195 : 245;
+
+        if (entry.isDir) {
+            const int tabW = (coverW * 42) / 100;
+            const int tabH = 14;
+            // Folder shadow & silhouette.
+            epd_fill_rect({coverX + 3, coverY + tabH + 3, coverW, coverH - tabH}, 0xb0, paper);
+            epd_fill_rect({coverX, coverY, tabW, tabH + 2}, 0xd0, paper);
+            epd_draw_rect({coverX, coverY, tabW, tabH + 2}, 0x30, paper);
+            epd_fill_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0xe0, paper);
+            epd_draw_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0x20, paper);
+            epd_draw_hline(coverX + 1, coverY + tabH, tabW - 2, 0xe0, paper);
+            font::drawScaledCentered(bigGlyph, coverX, coverY + tabH, coverW, coverH - tabH,
+                                     scalePct, plotPaperPixel, nullptr);
+        } else {
+            // Book cover shadow, spine band, inner frame, and large first character.
+            constexpr int spineW = 14;
+            epd_fill_rect({coverX + 4, coverY + 4, coverW, coverH}, 0xb0, paper);
+            epd_fill_rect({coverX, coverY, coverW, coverH}, 0xff, paper);
+            epd_fill_rect({coverX + 1, coverY + 1, spineW, coverH - 2}, 0xe0, paper);
+            epd_draw_vline(coverX + spineW, coverY + 1, coverH - 2, 0x60, paper);
+            epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
+            epd_draw_rect({coverX + spineW + 8, coverY + 10,
+                           coverW - spineW - 16, coverH - 20}, 0xb0, paper);
+            font::drawScaledCentered(bigGlyph, coverX + spineW + 8, coverY + 10,
+                                     coverW - spineW - 16, coverH - 20, scalePct,
+                                     plotPaperPixel, nullptr);
+            if (entry.isEpub) {
+                const int tagW = measureSmallText("EPUB") + 8;
+                const int tagX = coverX + coverW - tagW - 6;
+                const int tagY = coverY + coverH - 26;
+                epd_fill_rect({tagX, tagY, tagW, 20}, 0xf0, paper);
+                epd_draw_rect({tagX, tagY, tagW, 20}, 0x70, paper);
+                drawSmallText("EPUB", tagX + 4, tagY - 1);
+            }
+        }
     }
 
     const std::string display = truncateText(title, cellW);
@@ -421,7 +528,8 @@ void drawShelfContent(const status::Snapshot &snap) {
         const int c = static_cast<int>(i) % g.cols;
         const int cx = margin + c * (g.cellW + g.colGap);
         const int cy = g.top + r * (g.cellH + g.rowGap);
-        drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i].name);
+        drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i]);
+        vTaskDelay(1);
     }
     const size_t totalPages = (files.size() + perPage - 1) / perPage;
     if (totalPages > 1) {
@@ -455,15 +563,7 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelfPage = 0;
     DIR *dir = mountCard() ? opendir(directory.c_str()) : nullptr;
     if (!dir) {
-        if (customFontBuf) {
-            hasCustomFont = false;
-            heap_caps_free(customFontBuf);
-            customFontBuf = nullptr;
-        }
-        if (card) {
-            esp_vfs_fat_sdcard_unmount("/sd", card);
-            card = nullptr;
-        }
+        unmountCard(true);
         directory = storage::booksDir;
         errorPage(Issue::card, update);
         return;
@@ -471,11 +571,32 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     while (auto entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
-        if (entry->d_type == DT_DIR) {
-            files.push_back({name + "/", true, 0, 0});
-        } else if (name.size() > 4 && !strcasecmp(name.c_str() + name.size() - 4, ".txt")) {
-            const storage::BookRecord rec = storage::loadRecord(directory + "/" + name);
-            files.push_back({std::move(name), false, rec.lastRead, rec.readSeq});
+        const std::string full = directory + "/" + name;
+        bool isDir = (entry->d_type == DT_DIR);
+        struct stat st{};
+        bool haveStat = false;
+        if (entry->d_type == DT_UNKNOWN) {
+            if (stat(full.c_str(), &st) == 0) {
+                haveStat = true;
+                isDir = S_ISDIR(st.st_mode);
+            }
+        }
+        if (isDir) {
+            // macOS / Apple Books exports .epub as an unpacked directory bundle.
+            if (hasExtension(name, ".epub") && epub::isEpubPackageDir(full)) {
+                if (!haveStat) stat(full.c_str(), &st);
+                const storage::BookRecord rec = storage::loadRecord(full);
+                files.push_back({std::move(name), false, true, st.st_size, st.st_mtime,
+                                 rec.lastRead, rec.readSeq});
+            } else {
+                files.push_back({name + "/", true, false, 0, 0, 0, 0});
+            }
+        } else if (hasExtension(name, ".txt") || hasExtension(name, ".epub")) {
+            const bool isEpub = hasExtension(name, ".epub");
+            if (!haveStat) stat(full.c_str(), &st);
+            const storage::BookRecord rec = storage::loadRecord(full);
+            files.push_back({std::move(name), false, isEpub, st.st_size, st.st_mtime,
+                             rec.lastRead, rec.readSeq});
         }
     }
     closedir(dir);
@@ -500,14 +621,30 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelf(update);
 }
 
+void closeBook() {
+    if (book) { fclose(book); book = nullptr; }
+    if (isEpubBook) {
+        epubBook.close();
+        epubChapterText.clear();
+        epubChapter = 0;
+        isEpubBook = false;
+    }
+}
+
 // Layout is shared by painting and lazy reconstruction of earlier page offsets.
 long layout(long offset, bool paint) {
     const typeset::DrawCallbacks cb{plotPaperPixel, fillPaperRect, nullptr};
+    if (isEpubBook) {
+        return typeset::layoutMemory(epubChapterText.data(), epubChapterText.size(),
+                                     offset, width, height, readingStyle,
+                                     activeFontSet(), paint, cb);
+    }
     return typeset::layoutPage(book, offset, width, height, readingStyle,
                                activeFontSet(), paint, cb);
 }
 
 std::string currentBookTitle() {
+    if (isEpubBook && !epubBook.title().empty()) return epubBook.title();
     if (path.empty()) return "";
     const size_t slash = path.rfind('/');
     const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
@@ -522,13 +659,18 @@ bool loadLegacyNvsBookmark(const std::string &candidatePath, Bookmark &out) {
     char key[16];
     std::snprintf(key, sizeof(key), "b%02x%02x%02x%02x%02x%02x%02x",
                   digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6]);
-    size_t n = sizeof(out);
-    return nvs_get_blob(store, key, &out, &n) == ESP_OK && n == sizeof(out);
+    LegacyNvsBookmark legacy{};
+    size_t n = sizeof(legacy);
+    if (nvs_get_blob(store, key, &legacy, &n) == ESP_OK && n == sizeof(legacy)) {
+        out = {0, legacy.page, legacy.offset, legacy.size, legacy.modified};
+        return true;
+    }
+    return false;
 }
 
 Bookmark loadProgress() {
     const storage::BookRecord rec = storage::loadRecord(path);
-    if (rec.found) return {rec.page, rec.offset, rec.size, rec.modified};
+    if (rec.found) return {rec.chapter, rec.page, rec.offset, rec.size, rec.modified};
 
     // Fallback: migrate bookmark from legacy NVS storage (current path or pre-/books root path).
     Bookmark pos{};
@@ -539,17 +681,18 @@ Bookmark loadProgress() {
         if (loadLegacyNvsBookmark(legacyPath, pos)) return pos;
     }
     if (store) {
-        LegacyProgress last{};
-        size_t n = sizeof(last);
-        if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
-            last.path[sizeof(last.path) - 1] == 0 && path == last.path)
-            return {last.page, last.offset, last.size, last.modified};
+        auto last = std::make_unique<LegacyProgress>();
+        size_t n = sizeof(LegacyProgress);
+        if (nvs_get_blob(store, "last", last.get(), &n) == ESP_OK && n == sizeof(LegacyProgress) &&
+            last->path[sizeof(last->path) - 1] == 0 && path == last->path)
+            return {0, last->page, last->offset, last->size, last->modified};
     }
     return {};
 }
 
 void saveProgress() {
     storage::BookRecord rec{};
+    rec.chapter = isEpubBook ? static_cast<uint32_t>(epubChapter) : 0;
     rec.page = static_cast<uint32_t>(page);
     rec.offset = offsets[page - basePage];
     rec.size = fileInfo.st_size;
@@ -576,14 +719,29 @@ void loadReadingStyle() {
     uint8_t v = 0;
     if (nvs_get_u8(store, "fsize", &v) == ESP_OK && v < 4) readingStyle.sizeIndex = v;
     if (nvs_get_u8(store, "lspace", &v) == ESP_OK && v < 3) readingStyle.spacingIndex = v;
-    if (nvs_get_u8(store, "rhdr", &v) == ESP_OK) readingStyle.showHeader = v != 0;
+    if (nvs_get_u8(store, "rhdr2", &v) == ESP_OK) readingStyle.showHeader = v != 0;
 }
 
 void saveReadingStyle() {
     if (!store) return;
     nvs_set_u8(store, "fsize", readingStyle.sizeIndex);
     nvs_set_u8(store, "lspace", readingStyle.spacingIndex);
-    nvs_set_u8(store, "rhdr", readingStyle.showHeader ? 1 : 0);
+    nvs_set_u8(store, "rhdr2", readingStyle.showHeader ? 1 : 0);
+    nvs_commit(store);
+}
+
+void loadSelectedFontName() {
+    if (!store) return;
+    char buf[96]{};
+    size_t len = sizeof(buf);
+    if (nvs_get_str(store, "fontname", buf, &len) == ESP_OK) {
+        selectedFontFile = buf;
+    }
+}
+
+void saveSelectedFontName() {
+    if (!store) return;
+    nvs_set_str(store, "fontname", selectedFontFile.c_str());
     nvs_commit(store);
 }
 
@@ -594,6 +752,14 @@ panel::ReadingContext buildReadingContext() {
     ctx.bookTitle = currentBookTitle();
     ctx.pageNumber = static_cast<uint32_t>(page + 1);
     ctx.progressPermille = currentProgressPermille;
+    ctx.hasToc = isEpubBook && !epubBook.toc().empty();
+    ctx.toc = ctx.hasToc ? &epubBook.toc() : nullptr;
+    ctx.currentSpine = static_cast<uint32_t>(epubChapter);
+    ctx.tocPage = tocPage;
+    ctx.activeFontLabel = activeFontShortLabel();
+    ctx.fontList = &fontDisplayLabels;
+    ctx.activeFontIndex = activeFontIndex();
+    ctx.fontPage = fontPage;
     return ctx;
 }
 
@@ -605,7 +771,19 @@ bool paintReadingContent(const status::Snapshot &snap) {
     hasNext = next > 0;
     if (hasNext && offsets.size() == page - basePage + 1) offsets.push_back(next);
 
-    if (fileInfo.st_size > 0) {
+    if (isEpubBook && epubChapter < epubBook.spine().size() && epubBook.totalSpineBytes() > 0) {
+        const auto &si = epubBook.spine()[epubChapter];
+        const bool isLastChapter = (epubChapter + 1 >= epubBook.spine().size());
+        if (isLastChapter && !hasNext) {
+            currentProgressPermille = 1000;
+        } else {
+            const uint64_t chLen = std::max<size_t>(1, epubChapterText.size());
+            const uint64_t chDone = hasNext ? static_cast<uint64_t>(next) : chLen;
+            const uint64_t bookPos = si.cumulativeOffset + (static_cast<uint64_t>(si.uncompSize) * chDone) / chLen;
+            const uint64_t permille = (bookPos * 1000ULL) / epubBook.totalSpineBytes();
+            currentProgressPermille = static_cast<int>(std::clamp<uint64_t>(permille, 1, 999));
+        }
+    } else if (fileInfo.st_size > 0) {
         if (!hasNext) {
             currentProgressPermille = 1000;
         } else {
@@ -692,24 +870,75 @@ void runFastRefreshTest() {
     present(papers3::Update::normal, true);
 }
 
+bool loadEpubChapterAt(size_t spineIdx, long startOffset, uint32_t startPage) {
+    if (!isEpubBook || spineIdx >= epubBook.spine().size()) return false;
+    if (!epubBook.loadChapterText(spineIdx, epubChapterText)) return false;
+    epubChapter = spineIdx;
+    const long clamped = std::clamp<long>(startOffset, 0,
+                                          static_cast<long>(epubChapterText.size()));
+    basePage = page = startPage;
+    offsets.assign(1, clamped);
+    return true;
+}
+
 void openBook(const std::string &file) {
     path = file;
-    if (book) fclose(book);
-    book = fopen(path.c_str(),"rb");
-    if (!book || stat(path.c_str(),&fileInfo) != 0) { errorPage(Issue::file); return; }
+    closeBook();
+    if (stat(path.c_str(), &fileInfo) != 0) { errorPage(Issue::file); return; }
     const Bookmark saved = loadProgress();
-    bool resume = saved.size == fileInfo.st_size &&
-                  saved.modified == fileInfo.st_mtime && saved.offset >= 0 &&
-                  (saved.offset == 0 || saved.offset < fileInfo.st_size);
-    basePage = page = resume ? saved.page : 0;
-    offsets.assign(1, resume ? saved.offset : 0);
+    const bool fileUnchanged = saved.size == fileInfo.st_size &&
+                               saved.modified == fileInfo.st_mtime && saved.offset >= 0;
+
+    if (hasExtension(path, ".epub")) {
+        ESP_LOGI("reader", "Opening EPUB %s", path.c_str());
+        if (!epubBook.open(path)) {
+            ESP_LOGW("reader", "Failed to open EPUB %s", path.c_str());
+            errorPage(Issue::file);
+            return;
+        }
+        isEpubBook = true;
+        tocPage = 0;
+        size_t targetCh = (fileUnchanged && saved.chapter < epubBook.spine().size())
+                              ? static_cast<size_t>(saved.chapter)
+                              : 0;
+        long targetOff = fileUnchanged ? saved.offset : 0;
+        uint32_t targetPage = fileUnchanged ? saved.page : 0;
+
+        // When starting a fresh EPUB from chapter 0, skip empty wrapper chapters if chapter 0 has no text.
+        if (!fileUnchanged) {
+            for (size_t i = 0; i < epubBook.spine().size(); ++i) {
+                if (epubBook.loadChapterText(i, epubChapterText) && !epubChapterText.empty()) {
+                    targetCh = i;
+                    break;
+                }
+            }
+        }
+        if (!loadEpubChapterAt(targetCh, targetOff, targetPage)) {
+            closeBook();
+            errorPage(Issue::file);
+            return;
+        }
+        if (targetOff >= static_cast<long>(epubChapterText.size())) {
+            basePage = page = 0;
+            offsets.assign(1, 0);
+        }
+    } else {
+        book = fopen(path.c_str(), "rb");
+        if (!book) { errorPage(Issue::file); return; }
+        const bool resume = fileUnchanged &&
+                            (saved.offset == 0 || saved.offset < fileInfo.st_size);
+        basePage = page = resume ? saved.page : 0;
+        offsets.assign(1, resume ? saved.offset : 0);
+    }
+
     view = View::reading;
     overlay = panel::Overlay::none;
-    if (render(papers3::Update::normal)) saveProgress();
+    // Use a clean refresh when entering reading view from the shelf to eliminate any border/cover ghosting.
+    if (render(papers3::Update::clean)) saveProgress();
 }
 
 void goShelf() {
-    if (book) { fclose(book); book=nullptr; }
+    closeBook();
     overlay = panel::Overlay::none;
     scan(0, papers3::Update::normal);
 }
@@ -730,7 +959,56 @@ bool turnShelf(bool forward) {
 }
 
 bool turn(bool forward) {
-    if ((forward && !hasNext) || (!forward && !page)) return false;
+    if (forward && !hasNext) {
+        if (!isEpubBook) return false;
+        // Advance to the next non-empty EPUB spine chapter.
+        for (size_t nextCh = epubChapter + 1; nextCh < epubBook.spine().size(); ++nextCh) {
+            std::string text;
+            if (epubBook.loadChapterText(nextCh, text) && !text.empty()) {
+                epubChapter = nextCh;
+                epubChapterText = std::move(text);
+                basePage = page = 0;
+                offsets.assign(1, 0);
+                if (render(sweep(true))) {
+                    saveProgress();
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    if (!forward && !page) {
+        if (!isEpubBook || epubChapter == 0) return false;
+        // Move to the last page of the previous non-empty EPUB spine chapter.
+        for (size_t cand = epubChapter; cand > 0; --cand) {
+            const size_t prevCh = cand - 1;
+            std::string text;
+            if (epubBook.loadChapterText(prevCh, text) && !text.empty()) {
+                epubChapter = prevCh;
+                epubChapterText = std::move(text);
+                std::vector<long> chOffsets{0};
+                for (;;) {
+                    const long nxt = layout(chOffsets.back(), false);
+                    if (nxt <= 0) break;
+                    if (nxt <= chOffsets.back()) break;
+                    chOffsets.push_back(nxt);
+                    if ((chOffsets.size() % 16) == 0) vTaskDelay(1);
+                }
+                basePage = 0;
+                page = chOffsets.size() - 1;
+                offsets.swap(chOffsets);
+                if (render(sweep(false))) {
+                    saveProgress();
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
     if (!forward && page == basePage) {
         const long anchor = offsets.front();
         if (anchor <= 0) { page = basePage = 0; return false; }
@@ -821,15 +1099,45 @@ void reflowCurrentReadingPage() {
     present(papers3::Update::normal, true);
 }
 
+void turnTocPage(bool forward) {
+    if (!isEpubBook || epubBook.toc().empty()) return;
+    const size_t perPage = panel::tocPageSize(width, height);
+    const size_t totalPages = std::max<size_t>(1, (epubBook.toc().size() + perPage - 1) / perPage);
+    if (forward) {
+        if (tocPage + 1 >= totalPages) return;
+        ++tocPage;
+    } else {
+        if (tocPage == 0) return;
+        --tocPage;
+    }
+    present(papers3::Update::normal, true);
+}
+
+void turnFontPage(bool forward) {
+    if (fontDisplayLabels.empty()) return;
+    const size_t perPage = panel::fontPageSize(width, height);
+    const size_t totalPages = std::max<size_t>(1, (fontDisplayLabels.size() + perPage - 1) / perPage);
+    if (forward) {
+        if (fontPage + 1 >= totalPages) return;
+        ++fontPage;
+    } else {
+        if (fontPage == 0) return;
+        --fontPage;
+    }
+    present(papers3::Update::normal, true);
+}
+
 void handleOverlayTap(int x, int y) {
     const bool readingActive = (view == View::reading);
-    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay, readingActive);
+    const bool hasToc = readingActive && isEpubBook && !epubBook.toc().empty();
+    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay, readingActive, hasToc);
     switch (hit) {
     case panel::Hit::none:
         return;
     case panel::Hit::dismiss:
         overlay = panel::Overlay::none;
-        present(papers3::Update::normal, view != View::reading);
+        present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                view != View::reading);
         return;
     case panel::Hit::toggleWifi:
         status::setWifiEnabled(!status::wifiEnabled());
@@ -890,6 +1198,72 @@ void handleOverlayTap(int x, int y) {
         saveReadingStyle();
         reflowCurrentReadingPage();
         return;
+    case panel::Hit::openToc: {
+        if (!hasToc) return;
+        const auto &toc = epubBook.toc();
+        size_t activeIdx = 0;
+        for (size_t i = 0; i < toc.size(); ++i) {
+            if (toc[i].spineIndex <= epubChapter) activeIdx = i;
+        }
+        tocPage = activeIdx / panel::tocPageSize(width, height);
+        overlay = panel::Overlay::tocDrawer;
+        present(papers3::Update::normal, true);
+        return;
+    }
+    case panel::Hit::tocPrevPage:
+        turnTocPage(false);
+        return;
+    case panel::Hit::tocNextPage:
+        turnTocPage(true);
+        return;
+    case panel::Hit::tocItem: {
+        if (!hasToc) return;
+        const int idx = panel::tocHitIndex(x, y, width, height, tocPage, epubBook.toc().size());
+        if (idx < 0) return;
+        const uint32_t targetSpine = epubBook.toc()[static_cast<size_t>(idx)].spineIndex;
+        overlay = panel::Overlay::none;
+        if (loadEpubChapterAt(targetSpine, 0, 0) && render(papers3::Update::clean)) {
+            saveProgress();
+        } else {
+            errorPage(Issue::file);
+        }
+        return;
+    }
+    case panel::Hit::openFont: {
+        if (card) refreshFontInventory();
+        fontPage = activeFontIndex() / panel::fontPageSize(width, height);
+        overlay = panel::Overlay::fontDrawer;
+        present(papers3::Update::normal, true);
+        return;
+    }
+    case panel::Hit::fontPrevPage:
+        turnFontPage(false);
+        return;
+    case panel::Hit::fontNextPage:
+        turnFontPage(true);
+        return;
+    case panel::Hit::fontItem: {
+        const int idx = panel::fontHitIndex(x, y, width, height, fontPage, fontDisplayLabels.size());
+        if (idx < 0) return;
+        const std::string nextFile = (idx == 0) ? std::string() : availableFontFiles[static_cast<size_t>(idx - 1)];
+        overlay = panel::Overlay::none;
+        const bool changed = (nextFile != selectedFontFile) || (idx > 0 && !hasCustomFont);
+        if (changed) {
+            selectedFontFile = nextFile;
+            applySelectedFont();
+            saveSelectedFontName();
+            if (view == View::reading && !offsets.empty()) {
+                const long anchor = offsets[page - basePage];
+                offsets.assign(1, anchor);
+                basePage = page;
+            }
+            present(papers3::Update::clean, view != View::reading);
+        } else {
+            present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                    view != View::reading);
+        }
+        return;
+    }
     }
 }
 
@@ -947,6 +1321,8 @@ void enterSleep() {
     screensaver::render(paper, rotation, width, height, cardReady, centered);
     papers3::refresh(papers3::Update::clean);
     papers3::releasePower();
+    // Unmount SD while sleeping: zero background SPI polling and safe card swap during standby.
+    unmountCard(true);
 }
 
 void enterScreenOff() {
@@ -956,6 +1332,7 @@ void enterScreenOff() {
     beginPage();
     papers3::refresh(papers3::Update::clean);
     papers3::releasePower();
+    unmountCard(true);
 }
 
 void wake() {
@@ -963,18 +1340,60 @@ void wake() {
     sleeping = false;
     overlay = panel::Overlay::none;
     ESP_LOGI("reader", "Waking from standby");
-    present(papers3::Update::normal, view != View::reading);
+    if (view == View::reading && !path.empty()) {
+        if (!mountCard()) {
+            directory = storage::booksDir;
+            errorPage(Issue::card, papers3::Update::normal);
+            return;
+        }
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0 &&
+            (S_ISREG(st.st_mode) || (S_ISDIR(st.st_mode) && hasExtension(path, ".epub")))) {
+            openBook(path);
+        } else {
+            directory = storage::booksDir;
+            scan(0, papers3::Update::normal);
+        }
+        return;
+    }
+    if (view == View::shelf || view == View::error) {
+        const size_t prevShelfPage = (view == View::shelf) ? shelfPage : 0;
+        scan(prevShelfPage, papers3::Update::normal);
+        return;
+    }
+    present(papers3::Update::normal, true);
+}
+
+// Lightweight awake-only SD card hot-plug detector (PaperS3 has no hardware CD pin).
+// Returns true when a removal or insertion event changed the UI.
+bool pollSdHotplug() {
+    if (card) {
+        if (sdmmc_get_status(card) == ESP_OK) return false;
+        // Confirm once after a short debounce to avoid transient SPI hiccups.
+        vTaskDelay(pdMS_TO_TICKS(80));
+        if (sdmmc_get_status(card) == ESP_OK) return false;
+        ESP_LOGW("reader", "SD card removed while awake");
+        unmountCard(true);
+        directory = storage::booksDir;
+        errorPage(Issue::card, papers3::Update::normal);
+        return true;
+    }
+
+    if (mountCard()) {
+        ESP_LOGI("reader", "SD card inserted while awake");
+        overlay = panel::Overlay::none;
+        directory = storage::booksDir;
+        scan(0, papers3::Update::normal);
+        return true;
+    }
+    return false;
 }
 
 void powerOff() {
     ESP_LOGI("reader", "Powering off PaperS3");
     papers3::releasePower();
-    if (book) { fclose(book); book = nullptr; }
+    unmountCard(false);
     if (store) { nvs_close(store); store = 0; }
-    if (card) {
-        esp_vfs_fat_sdcard_unmount("/sd", card);
-        card = nullptr;
-    }
     vTaskDelay(pdMS_TO_TICKS(100));
     // PaperS3's power-hold latch requires pulses on GPIO44 to cut battery power.
     gpio_set_direction(powerHoldPin, GPIO_MODE_OUTPUT);
@@ -997,6 +1416,10 @@ void shutdownWithScreensaver() {
 }
 
 extern "C" void app_main() {
+    ESP_LOGI("reader", "Boot reset_reason=%d free_dram=%lu free_psram=%lu",
+             static_cast<int>(esp_reset_reason()),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     ESP_ERROR_CHECK(eh_agent_start());
     ESP_ERROR_CHECK(eh_manage_wifi());
     paper = papers3::initDisplay();
@@ -1023,6 +1446,7 @@ extern "C" void app_main() {
         ESP_LOGW("reader", "Unable to open bookmark storage");
     loadRotationLock();
     loadReadingStyle();
+    loadSelectedFontName();
     scan();
     // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
     // Stage 2: power off on battery after 1 hour idle.
@@ -1036,6 +1460,7 @@ extern "C" void app_main() {
     bool ignoreTouchRelease = false;
     int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
     TickType_t lastPose = 0;
+    TickType_t lastSdPoll = lastContact;
     for (;;) {
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
         lgfx::touch_point_t touch{};
@@ -1052,6 +1477,7 @@ extern "C" void app_main() {
                 lastContact = now;
                 batteryIdleSince = now;
                 lastPose = now;
+                lastSdPoll = now;
                 ignoreTouchRelease = true;
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
@@ -1063,6 +1489,7 @@ extern "C" void app_main() {
                 lastContact = now;
                 batteryIdleSince = now;
                 lastPose = now;
+                lastSdPoll = now;
                 remote::reply(command, true);
                 while (remote::receive(command)) remote::reply(command, false);
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -1135,7 +1562,14 @@ extern "C" void app_main() {
                 if (overlay == panel::Overlay::control &&
                     sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
                     overlay = panel::Overlay::none;
-                    present(papers3::Update::normal, view != View::reading);
+                    present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                            view != View::reading);
+                } else if (overlay == panel::Overlay::tocDrawer &&
+                           std::abs(ex - sx) >= 54 && std::abs(ex - sx) > std::abs(ey - sy)) {
+                    turnTocPage(ex < sx);
+                } else if (overlay == panel::Overlay::fontDrawer &&
+                           std::abs(ex - sx) >= 54 && std::abs(ex - sx) > std::abs(ey - sy)) {
+                    turnFontPage(ex < sx);
                 } else if (travel <= 24) {
                     handleOverlayTap(ex, ey);
                     if (touchSampled()) ignoreTouchRelease = true;
@@ -1157,6 +1591,18 @@ extern "C" void app_main() {
             now = xTaskGetTickCount();
             lastContact = now;
             batteryIdleSince = now;
+        }
+        const TickType_t sdPollInterval = card ? pdMS_TO_TICKS(1500) : pdMS_TO_TICKS(2000);
+        if (!tracking && !pressed && view != View::fastTest &&
+            now - lastSdPoll >= sdPollInterval) {
+            lastSdPoll = now;
+            if (pollSdHotplug()) {
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastSdPoll = now;
+                continue;
+            }
         }
         if (!sleeping && !tracking && !pressed && now - lastContact >= sleepTimeout) {
             enterSleep();

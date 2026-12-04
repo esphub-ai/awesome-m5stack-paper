@@ -13,7 +13,7 @@ constexpr uint8_t kDefaultSpacingIndex = 1; // 1.75x
 struct ReadingStyle {
     uint8_t sizeIndex = kDefaultSizeIndex;       // 0..3 -> 24 / 30 / 34 / 38 px
     uint8_t spacingIndex = kDefaultSpacingIndex; // 0: tight, 1: medium, 2: loose
-    bool showHeader = true;
+    bool showHeader = false;
 
     int fontSize() const {
         return kFontSizes[sizeIndex < 4 ? sizeIndex : kDefaultSizeIndex];
@@ -58,5 +58,11 @@ int readUtf8File(FILE *f);
 long layoutPage(FILE *book, long startOffset, int width, int height,
                 const ReadingStyle &style, const FontSet &fonts,
                 bool paint, const DrawCallbacks &draw);
+
+// Typeset (and optionally paint) one page from an in-memory UTF-8 chapter buffer
+// (used for EPUB chapters; supports '\x1e' explicit heading markers).
+long layoutMemory(const char *data, size_t len, long startOffset, int width, int height,
+                  const ReadingStyle &style, const FontSet &fonts,
+                  bool paint, const DrawCallbacks &draw);
 
 } // namespace typeset

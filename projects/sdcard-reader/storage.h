@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace storage {
 constexpr char booksDir[] = "/sd/books";
@@ -11,6 +12,7 @@ constexpr char screensaversDir[] = "/sd/systems/screensavers";
 constexpr char dataDir[] = "/sd/systems/data";
 
 struct BookRecord {
+    uint32_t chapter = 0;   // Spine chapter index for EPUB (0 for TXT)
     uint32_t page = 0;
     long offset = 0;
     int64_t size = 0;
@@ -29,7 +31,17 @@ BookRecord loadRecord(const std::string &bookPath);
 // Save a book's reading record (updating lastRead and monotonic readSeq) under /sd/systems/data/.
 bool saveRecord(const std::string &bookPath, BookRecord &record);
 
-// Scan /sd/systems/fonts for a valid pre-baked glyph pack (.bin) and load it into PSRAM.
+// Return deterministic cache path base under /sd/systems/data/<hash16> (without extension).
+std::string cacheBasePath(const std::string &bookPath);
+
+// List valid font pack filenames (.bin) available under /sd/systems/fonts/, sorted by name.
+std::vector<std::string> listCustomFonts();
+
+// Load a specific pre-baked glyph pack (.bin) by filename from /sd/systems/fonts/ into PSRAM.
+// Writes loaded byte length to outSize when non-null; returns nullptr if missing or invalid.
+uint8_t *loadCustomFontByName(const std::string &filename, size_t *outSize = nullptr);
+
+// Scan /sd/systems/fonts for the first valid pre-baked glyph pack (.bin) and load it into PSRAM.
 // Supports both RFNT v2 compressed packs and legacy 24x30 packs.
 // Writes loaded byte length to outSize when non-null; returns nullptr if none is valid.
 uint8_t *loadCustomFont(size_t *outSize = nullptr);
