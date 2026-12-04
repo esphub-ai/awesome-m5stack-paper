@@ -716,14 +716,14 @@ void loadReadingStyle() {
     uint8_t v = 0;
     if (nvs_get_u8(store, "fsize", &v) == ESP_OK && v < 4) readingStyle.sizeIndex = v;
     if (nvs_get_u8(store, "lspace", &v) == ESP_OK && v < 3) readingStyle.spacingIndex = v;
-    if (nvs_get_u8(store, "rhdr", &v) == ESP_OK) readingStyle.showHeader = v != 0;
+    if (nvs_get_u8(store, "rhdr2", &v) == ESP_OK) readingStyle.showHeader = v != 0;
 }
 
 void saveReadingStyle() {
     if (!store) return;
     nvs_set_u8(store, "fsize", readingStyle.sizeIndex);
     nvs_set_u8(store, "lspace", readingStyle.spacingIndex);
-    nvs_set_u8(store, "rhdr", readingStyle.showHeader ? 1 : 0);
+    nvs_set_u8(store, "rhdr2", readingStyle.showHeader ? 1 : 0);
     nvs_commit(store);
 }
 
@@ -930,7 +930,8 @@ void openBook(const std::string &file) {
 
     view = View::reading;
     overlay = panel::Overlay::none;
-    if (render(papers3::Update::normal)) saveProgress();
+    // Use a clean refresh when entering reading view from the shelf to eliminate any border/cover ghosting.
+    if (render(papers3::Update::clean)) saveProgress();
 }
 
 void goShelf() {
@@ -1132,7 +1133,8 @@ void handleOverlayTap(int x, int y) {
         return;
     case panel::Hit::dismiss:
         overlay = panel::Overlay::none;
-        present(papers3::Update::normal, view != View::reading);
+        present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                view != View::reading);
         return;
     case panel::Hit::toggleWifi:
         status::setWifiEnabled(!status::wifiEnabled());
@@ -1217,7 +1219,7 @@ void handleOverlayTap(int x, int y) {
         if (idx < 0) return;
         const uint32_t targetSpine = epubBook.toc()[static_cast<size_t>(idx)].spineIndex;
         overlay = panel::Overlay::none;
-        if (loadEpubChapterAt(targetSpine, 0, 0) && render(papers3::Update::normal)) {
+        if (loadEpubChapterAt(targetSpine, 0, 0) && render(papers3::Update::clean)) {
             saveProgress();
         } else {
             errorPage(Issue::file);
@@ -1247,9 +1249,15 @@ void handleOverlayTap(int x, int y) {
             selectedFontFile = nextFile;
             applySelectedFont();
             saveSelectedFontName();
-            reflowCurrentReadingPage();
+            if (view == View::reading && !offsets.empty()) {
+                const long anchor = offsets[page - basePage];
+                offsets.assign(1, anchor);
+                basePage = page;
+            }
+            present(papers3::Update::clean, view != View::reading);
         } else {
-            present(papers3::Update::normal, view != View::reading);
+            present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                    view != View::reading);
         }
         return;
     }
@@ -1547,7 +1555,8 @@ extern "C" void app_main() {
                 if (overlay == panel::Overlay::control &&
                     sy - ey >= 54 && sy - ey > std::abs(ex - sx)) {
                     overlay = panel::Overlay::none;
-                    present(papers3::Update::normal, view != View::reading);
+                    present(view == View::reading ? papers3::Update::clean : papers3::Update::normal,
+                            view != View::reading);
                 } else if (overlay == panel::Overlay::tocDrawer &&
                            std::abs(ex - sx) >= 54 && std::abs(ex - sx) > std::abs(ey - sy)) {
                     turnTocPage(ex < sx);

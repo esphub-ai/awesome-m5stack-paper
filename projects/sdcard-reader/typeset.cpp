@@ -465,10 +465,10 @@ PageMetrics computeMetrics(int width, int height, const ReadingStyle &style) {
 
     PageMetrics m{};
     m.fontSize = fontSize;
-    m.marginX = landscape ? 44 : 30;
-    m.headerHeight = style.showHeader ? 46 : 0;
-    m.marginTop = style.showHeader ? (landscape ? 62 : 68) : (landscape ? 30 : 34);
-    m.marginBottom = landscape ? 26 : 32;
+    m.marginX = landscape ? 24 : 18;
+    m.headerHeight = style.showHeader ? 38 : 0;
+    m.marginTop = style.showHeader ? (landscape ? 50 : 54) : (landscape ? 18 : 22);
+    m.marginBottom = landscape ? 18 : 22;
     m.cellHeight = (fontSize * 38 + 15) / 30;
     m.contentWidth = width - 2 * m.marginX;
 
@@ -696,8 +696,8 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         const bool isHeading = atParaStart && (reachedNewline || reachedEof) &&
                                (explicitHeading ? (buf.size() <= 64) : looksLikeChapterHeading(buf));
         if (isHeading) {
-            const int preGap = linesPainted > 0 ? (m.fontSize / 3) : 0;
-            const int headingMaxW = std::max(m.fontSize * 4, m.contentWidth - 14);
+            const int preGap = linesPainted > 0 ? (m.fontSize / 2) : 0;
+            const int headingMaxW = std::max(m.fontSize * 4, m.contentWidth);
             const int headingPitch = (m.fontSize * 135 + 50) / 100;
 
             // Wrap long headings cleanly at word/dash boundaries (up to 3 lines).
@@ -740,15 +740,9 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
             }
             y += preGap;
             if (paint && draw.plot) {
-                if (draw.fillRect) {
-                    const int singleBarH = std::max(18, (m.fontSize * 92) / 100);
-                    const int barY = y + std::max(0, (m.cellHeight - singleBarH) / 2 - 2);
-                    const int barH = (numHLines - 1) * headingPitch + singleBarH;
-                    draw.fillRect(m.marginX, barY, 4, barH, 0x10, draw.ctx);
-                }
                 for (size_t ln = 0; ln < hLines.size(); ++ln) {
                     const int ly = y + static_cast<int>(ln) * headingPitch;
-                    int penX = m.marginX + 14;
+                    int penX = m.marginX;
                     for (size_t i = hLines[ln].start; i < hLines[ln].end; ++i) {
                         if (buf[i].kind == CharKind::softHyphen) continue;
                         if (penX + buf[i].baseAdvance > width - m.marginX) break;

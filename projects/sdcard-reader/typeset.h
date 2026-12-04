@@ -13,7 +13,7 @@ constexpr uint8_t kDefaultSpacingIndex = 1; // 1.75x
 struct ReadingStyle {
     uint8_t sizeIndex = kDefaultSizeIndex;       // 0..3 -> 24 / 30 / 34 / 38 px
     uint8_t spacingIndex = kDefaultSpacingIndex; // 0: tight, 1: medium, 2: loose
-    bool showHeader = true;
+    bool showHeader = false;
 
     int fontSize() const {
         return kFontSizes[sizeIndex < 4 ? sizeIndex : kDefaultSizeIndex];

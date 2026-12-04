@@ -411,7 +411,7 @@ void drawReadingHeader(uint8_t *paper, int width, int marginX,
 
     const int clampedPermille = std::max(0, std::min(1000, progressPermille));
     const int pct = (clampedPermille + 5) / 10;
-    const int textY = 12;
+    const int textY = 10;
 
     // Left: compact wall-clock time.
     const std::string timeStr = snap.timeText;
@@ -420,7 +420,7 @@ void drawReadingHeader(uint8_t *paper, int width, int marginX,
 
     // Right: compact battery icon + percentage.
     const int batX = width - marginX - 30;
-    drawCompactBatteryIcon(batX, 17, snap.batteryPct, snap.charging, paper);
+    drawCompactBatteryIcon(batX, 15, snap.batteryPct, snap.charging, paper);
 
     char pctBuf[16];
     std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
@@ -428,7 +428,7 @@ void drawReadingHeader(uint8_t *paper, int width, int marginX,
     const int pctX = batX - (snap.charging ? 18 : 10) - pctW;
     drawSm(pctBuf, pctX, textY);
 
-    // Center: truncated book title.
+    // Center: truncated book title (no divider or progress bar line).
     const int rightEdge = pctX - 14;
     const int availTitleW = std::max(0, rightEdge - leftEdge);
     if (availTitleW >= 40 && !bookTitle.empty()) {
@@ -438,15 +438,6 @@ void drawReadingHeader(uint8_t *paper, int width, int marginX,
         if (tx < leftEdge) tx = leftEdge;
         if (tx + tw > rightEdge) tx = std::max(leftEdge, rightEdge - tw);
         drawSm(title, tx, textY);
-    }
-
-    // Hairline progress bar directly beneath the header.
-    const int trackX = marginX;
-    const int trackW = width - 2 * marginX;
-    epd_draw_hline(trackX, 44, trackW, 0xc0, paper);
-    const int fillW = (trackW * clampedPermille + 500) / 1000;
-    if (fillW > 0) {
-        epd_fill_rect({trackX, 43, fillW, 3}, 0x20, paper);
     }
 }
 
