@@ -2,14 +2,16 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "epdiy.h"
+#include "epub.h"
 #include "status.h"
 #include "typeset.h"
 
 namespace panel {
 constexpr int statusBarHeight = 46;
 
-enum class Overlay { none, control, powerDrawer, debugDrawer };
+enum class Overlay { none, control, powerDrawer, debugDrawer, tocDrawer };
 
 enum class Hit {
     none,
@@ -29,6 +31,10 @@ enum class Hit {
     spacing1,
     spacing2,
     toggleHeader,
+    openToc,
+    tocPrevPage,
+    tocNextPage,
+    tocItem,
 };
 
 struct TextRenderer {
@@ -44,6 +50,10 @@ struct ReadingContext {
     std::string bookTitle;
     uint32_t pageNumber = 1;
     int progressPermille = 0; // 0..1000
+    bool hasToc = false;
+    const std::vector<epub::TocItem> *toc = nullptr;
+    uint32_t currentSpine = 0;
+    size_t tocPage = 0;
 };
 
 // Draw the top status bar (time, Wi-Fi state, battery level/charging).
@@ -64,11 +74,18 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
                  const ReadingContext &readingCtx, const TextRenderer &text);
 
 // Resolve a tap coordinate while an overlay is open.
-Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingActive);
+Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingActive,
+            bool hasToc = false);
+
+// Return how many TOC entries fit on one page of the TOC drawer.
+size_t tocPageSize(int width, int height);
+
+// Resolve a tapped TOC item index when hitTest returned Hit::tocItem; returns -1 if out of bounds.
+int tocHitIndex(int x, int y, int width, int height, size_t tocPage, size_t totalItems);
 
 // Check whether (x, y) is inside the Power tile of the control panel (for long-press).
 bool inPowerTile(int x, int y, int width, int height, bool readingActive);
 
 // Control panel height for the current screen dimensions and mode.
-int controlHeight(int height, bool readingActive);
+int controlHeight(int height, bool readingActive, bool hasToc = false);
 } // namespace panel

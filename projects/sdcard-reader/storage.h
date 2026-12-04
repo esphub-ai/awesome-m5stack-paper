@@ -11,6 +11,7 @@ constexpr char screensaversDir[] = "/sd/systems/screensavers";
 constexpr char dataDir[] = "/sd/systems/data";
 
 struct BookRecord {
+    uint32_t chapter = 0;   // Spine chapter index for EPUB (0 for TXT)
     uint32_t page = 0;
     long offset = 0;
     int64_t size = 0;
@@ -28,6 +29,9 @@ BookRecord loadRecord(const std::string &bookPath);
 
 // Save a book's reading record (updating lastRead and monotonic readSeq) under /sd/systems/data/.
 bool saveRecord(const std::string &bookPath, BookRecord &record);
+
+// Return deterministic cache path base under /sd/systems/data/<hash16> (without extension).
+std::string cacheBasePath(const std::string &bookPath);
 
 // Scan /sd/systems/fonts for a valid pre-baked glyph pack (.bin) and load it into PSRAM.
 // Supports both RFNT v2 compressed packs and legacy 24x30 packs.

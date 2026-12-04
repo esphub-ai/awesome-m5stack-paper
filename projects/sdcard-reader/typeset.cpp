@@ -163,24 +163,91 @@ font::Glyph resolveGlyph(const font::Pack *pack, uint32_t cp) {
     return g;
 }
 
+// Unified byte stream for FILE* (large TXT files) and in-memory UTF-8 chapter buffers (EPUB).
+struct TextSource {
+    FILE *file = nullptr;
+    const uint8_t *mem = nullptr;
+    size_t memLen = 0;
+    size_t memPos = 0;
+
+    void clearErr() {
+        if (file) std::clearerr(file);
+    }
+
+    bool seek(long pos) {
+        if (pos < 0) return false;
+        if (file) return std::fseek(file, pos, SEEK_SET) == 0;
+        memPos = std::min(static_cast<size_t>(pos), memLen);
+        return true;
+    }
+
+    long tell() const {
+        if (file) return std::ftell(file);
+        return static_cast<long>(memPos);
+    }
+
+    int getByte() {
+        if (file) return std::fgetc(file);
+        if (memPos >= memLen) return EOF;
+        return static_cast<int>(mem[memPos++]);
+    }
+
+    void ungetByte(int c) {
+        if (c == EOF) return;
+        if (file) std::ungetc(c, file);
+        else if (memPos > 0) --memPos;
+    }
+
+    bool readExact(unsigned char *dst, size_t n) {
+        if (file) return std::fread(dst, 1, n, file) == n;
+        if (memPos + n > memLen) return false;
+        std::memcpy(dst, mem + memPos, n);
+        memPos += n;
+        return true;
+    }
+
+    bool hasError() const {
+        return file ? (std::ferror(file) != 0) : false;
+    }
+
+    int readUtf8() {
+        int c = getByte();
+        if (c < 128) return c;
+        const int tails = (c >= 0xf0 && c <= 0xf4) ? 3 :
+                          (c >= 0xe0 && c < 0xf0) ? 2 :
+                          (c >= 0xc2 && c < 0xe0) ? 1 : 0;
+        if (!tails) return 0xfffd;
+        unsigned code = static_cast<unsigned>(c) & (0x7fu >> (tails + 1));
+        for (int i = 0; i < tails; ++i) {
+            c = getByte();
+            if (c < 0 || (c & 0xc0) != 0x80) {
+                if (c >= 0) ungetByte(c);
+                return 0xfffd;
+            }
+            code = (code << 6) | static_cast<unsigned>(c & 0x3f);
+        }
+        return static_cast<int>(code);
+    }
+};
+
 // Detect whether startOffset begins a new paragraph (start of file, right after BOM,
 // or preceded only by optional horizontal whitespace after CR/LF).
-bool isParagraphStartOffset(FILE *book, long startOffset) {
+bool isParagraphStartOffset(TextSource &src, long startOffset) {
     if (startOffset <= 0) return true;
     long probe = startOffset;
     int steps = 0;
     while (probe > 0 && steps < 64) {
         if (probe == 3) {
-            if (std::fseek(book, 0, SEEK_SET) == 0) {
+            if (src.seek(0)) {
                 unsigned char b[3]{};
-                if (std::fread(b, 1, 3, book) == 3 &&
+                if (src.readExact(b, 3) &&
                     b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) {
                     return true;
                 }
             }
         }
-        if (std::fseek(book, probe - 1, SEEK_SET) != 0) return false;
-        const int prev = std::fgetc(book);
+        if (!src.seek(probe - 1)) return false;
+        const int prev = src.getByte();
         if (prev == '\n' || prev == '\r') return true;
         if (prev == ' ' || prev == '\t') {
             --probe;
@@ -189,9 +256,9 @@ bool isParagraphStartOffset(FILE *book, long startOffset) {
         }
         // Check for UTF-8 ideographic space U+3000 (E3 80 80).
         if (prev == 0x80 && probe >= 3) {
-            if (std::fseek(book, probe - 3, SEEK_SET) == 0) {
+            if (src.seek(probe - 3)) {
                 unsigned char u[3]{};
-                if (std::fread(u, 1, 3, book) == 3 &&
+                if (src.readExact(u, 3) &&
                     u[0] == 0xe3 && u[1] == 0x80 && u[2] == 0x80) {
                     probe -= 3;
                     ++steps;
@@ -308,10 +375,9 @@ int readUtf8File(FILE *f) {
     return static_cast<int>(code);
 }
 
-long layoutPage(FILE *book, long startOffset, int width, int height,
-                const ReadingStyle &style, const FontSet &fonts,
-                bool paint, const DrawCallbacks &draw) {
-    if (!book) return -1;
+long layoutSource(TextSource &src, long startOffset, int width, int height,
+                  const ReadingStyle &style, const FontSet &fonts,
+                  bool paint, const DrawCallbacks &draw) {
     const font::Pack *pack = selectPack(fonts, style.fontSize());
     if (!pack) return -1;
 
@@ -319,9 +385,9 @@ long layoutPage(FILE *book, long startOffset, int width, int height,
     const int maxY = height - m.marginBottom;
     const int cjkLatinGap = std::max(3, (m.fontSize * 15 + 50) / 100);
 
-    std::clearerr(book);
-    bool atParaStart = isParagraphStartOffset(book, startOffset);
-    if (std::fseek(book, startOffset, SEEK_SET) != 0) return -1;
+    src.clearErr();
+    bool atParaStart = isParagraphStartOffset(src, startOffset);
+    if (!src.seek(startOffset)) return -1;
 
     int y = m.marginTop;
     int linesPainted = 0;
@@ -332,31 +398,37 @@ long layoutPage(FILE *book, long startOffset, int width, int height,
     buf.reserve(96);
 
     while (y + m.cellHeight <= maxY) {
-        if (std::fseek(book, cursor, SEEK_SET) != 0) return -1;
+        if (!src.seek(cursor)) return -1;
         const long lineRawStart = cursor;
+        bool explicitHeading = false;
 
         // When starting a paragraph, collapse empty lines and skip messy leading indentation
         // so every paragraph gets clean, uniform 2-em typography.
         if (atParaStart) {
             for (;;) {
-                const long pos = std::ftell(book);
-                int c = readUtf8File(book);
+                const long pos = src.tell();
+                int c = src.readUtf8();
                 if (c == EOF) {
                     hitEof = true;
                     cursor = pos;
                     break;
                 }
                 if (c == '\r') {
-                    int nxt = std::fgetc(book);
-                    if (nxt != EOF && nxt != '\n') std::ungetc(nxt, book);
+                    int nxt = src.getByte();
+                    if (nxt != EOF && nxt != '\n') src.ungetByte(nxt);
+                    continue;
+                }
+                if (c == 0x1e) {
+                    explicitHeading = true;
                     continue;
                 }
                 if (c == '\n' || isLeadingWhitespace(static_cast<uint32_t>(c))) {
+                    if (c == '\n') explicitHeading = false;
                     continue;
                 }
                 // Found the first visible character of this paragraph.
                 cursor = pos;
-                if (std::fseek(book, cursor, SEEK_SET) != 0) return -1;
+                if (!src.seek(cursor)) return -1;
                 break;
             }
             if (hitEof) break;
@@ -371,27 +443,27 @@ long layoutPage(FILE *book, long startOffset, int width, int height,
         const int readWidthCap = m.contentWidth + m.fontSize * 6;
 
         while (buf.size() < 96 && accumWidth < readWidthCap) {
-            const long charStart = std::ftell(book);
-            int c = readUtf8File(book);
+            const long charStart = src.tell();
+            int c = src.readUtf8();
             if (c == EOF) {
                 reachedEof = true;
                 afterNewline = charStart;
                 break;
             }
-            if (c == 0xfeff && charStart == 0) continue;
+            if ((c == 0xfeff && charStart == 0) || c == 0x1e) continue;
             if (c == '\r') {
-                int nxt = std::fgetc(book);
-                if (nxt != EOF && nxt != '\n') std::ungetc(nxt, book);
+                int nxt = src.getByte();
+                if (nxt != EOF && nxt != '\n') src.ungetByte(nxt);
                 reachedNewline = true;
-                afterNewline = std::ftell(book);
+                afterNewline = src.tell();
                 break;
             }
             if (c == '\n') {
                 reachedNewline = true;
-                afterNewline = std::ftell(book);
+                afterNewline = src.tell();
                 break;
             }
-            const long charEnd = std::ftell(book);
+            const long charEnd = src.tell();
             const uint32_t cp = static_cast<uint32_t>(c == '\t' ? ' ' : c);
 
             // Collapse repeated ASCII spaces inside prose to a single space.
@@ -466,9 +538,9 @@ long layoutPage(FILE *book, long startOffset, int width, int height,
             }
         }
 
-        // Check for standalone short chapter heading.
+        // Check for standalone short chapter heading (explicit EPUB <h1>-<h3> or TXT heuristic).
         const bool isHeading = atParaStart && (reachedNewline || reachedEof) &&
-                               looksLikeChapterHeading(buf);
+                               (explicitHeading ? (buf.size() <= 32) : looksLikeChapterHeading(buf));
         if (isHeading) {
             const int preGap = linesPainted > 0 ? (m.fontSize / 3) : 0;
             // Orphan heading protection: ensure at least one body line can fit after the heading.
@@ -675,18 +747,37 @@ long layoutPage(FILE *book, long startOffset, int width, int height,
         }
     }
 
-    if (std::ferror(book)) return -1;
+    if (src.hasError()) return -1;
     if (hitEof) return 0;
 
     // Peek ahead: if only trailing whitespace/newlines remain before EOF, treat as last page.
-    if (std::fseek(book, cursor, SEEK_SET) != 0) return -1;
+    if (!src.seek(cursor)) return -1;
     for (;;) {
-        int c = readUtf8File(book);
+        int c = src.readUtf8();
         if (c == EOF) return 0;
-        if (c != '\r' && c != '\n' && !isLeadingWhitespace(static_cast<uint32_t>(c))) {
+        if (c != '\r' && c != '\n' && c != 0x1e && !isLeadingWhitespace(static_cast<uint32_t>(c))) {
             return cursor;
         }
     }
+}
+
+long layoutPage(FILE *book, long startOffset, int width, int height,
+                const ReadingStyle &style, const FontSet &fonts,
+                bool paint, const DrawCallbacks &draw) {
+    if (!book) return -1;
+    TextSource src{};
+    src.file = book;
+    return layoutSource(src, startOffset, width, height, style, fonts, paint, draw);
+}
+
+long layoutMemory(const char *data, size_t len, long startOffset, int width, int height,
+                  const ReadingStyle &style, const FontSet &fonts,
+                  bool paint, const DrawCallbacks &draw) {
+    if (!data && len > 0) return -1;
+    TextSource src{};
+    src.mem = reinterpret_cast<const uint8_t *>(data);
+    src.memLen = len;
+    return layoutSource(src, startOffset, width, height, style, fonts, paint, draw);
 }
 
 } // namespace typeset

@@ -35,16 +35,20 @@ void ensureDir(const char *path) {
     }
 }
 
-std::string recordPathFor(const std::string &bookPath) {
+std::string cacheBasePath(const std::string &bookPath) {
     unsigned char digest[32]{};
     mbedtls_sha256(reinterpret_cast<const unsigned char *>(bookPath.data()),
                    bookPath.size(), digest, 0);
     char name[48];
-    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x.dat",
+    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x",
                   dataDir,
                   digest[0], digest[1], digest[2], digest[3],
                   digest[4], digest[5], digest[6], digest[7]);
     return name;
+}
+
+std::string recordPathFor(const std::string &bookPath) {
+    return cacheBasePath(bookPath) + ".dat";
 }
 
 uint64_t nextReadSeq() {
@@ -86,7 +90,9 @@ BookRecord loadRecord(const std::string &bookPath) {
         *eq = '\0';
         const char *key = line;
         const char *val = eq + 1;
-        if (std::strcmp(key, "page") == 0) {
+        if (std::strcmp(key, "chapter") == 0) {
+            rec.chapter = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
+        } else if (std::strcmp(key, "page") == 0) {
             rec.page = static_cast<uint32_t>(std::strtoul(val, nullptr, 10));
         } else if (std::strcmp(key, "offset") == 0) {
             rec.offset = std::strtol(val, nullptr, 10);
@@ -123,7 +129,8 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
         return false;
     }
     std::fprintf(f,
-                 "page=%lu\noffset=%ld\nsize=%lld\nmtime=%lld\nlast_read=%lld\nseq=%llu\npath=%s\n",
+                 "chapter=%lu\npage=%lu\noffset=%ld\nsize=%lld\nmtime=%lld\nlast_read=%lld\nseq=%llu\npath=%s\n",
+                 static_cast<unsigned long>(record.chapter),
                  static_cast<unsigned long>(record.page),
                  record.offset,
                  static_cast<long long>(record.size),

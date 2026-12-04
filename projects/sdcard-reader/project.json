@@ -1,7 +1,7 @@
 {
   "id": "455a7be8-fe8e-4707-8e9f-d1ab69cf8ff8",
   "name": "sdcard-reader",
-  "description": "Read UTF-8 text files from microSD (/books) on PaperS3 with LXGW WenKai grayscale typography (adjustable 24/30/34/38px sizes, line spacing, 2-em paragraph indent, full justification, Chinese kinsoku line-breaking, CJK-Latin spacing, and optional minimal reading header with progress bar), cover-grid bookshelf sorted by last-read time, SD-backed progress (/systems/data), custom fonts (/systems/fonts), pull-down control panel, four-way auto-rotation, LAN remote page turns, and two-stage screensaver sleep.",
+  "description": "Read UTF-8 TXT and EPUB 2/3 ebooks from microSD (/books) on PaperS3 with LXGW WenKai grayscale typography (adjustable 24/30/34/38px sizes, line spacing, 2-em paragraph indent, full justification, Chinese kinsoku line-breaking, CJK-Latin spacing, and optional minimal reading header with progress bar), real EPUB cover bookshelf cache, interactive TOC chapter drawer, SD-backed progress (/systems/data), custom fonts (/systems/fonts), pull-down control panel, four-way auto-rotation, LAN remote page turns, and two-stage screensaver sleep.",
   "boards": ["m5stack/papers3"],
   "tags": ["reader", "touch"],
   "author_id": "esphub"

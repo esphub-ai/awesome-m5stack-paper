@@ -209,6 +209,58 @@ Rect headerToggleRect(int width, int height) {
     return {left, rowY, width - padX - left, 56};
 }
 
+Rect tocButtonRect(int width, int height) {
+    const bool landscape = width > height;
+    if (landscape) {
+        const int rowY = statusBarHeight + 170;
+        const int btnW = 176;
+        return {width - padX - btnW, rowY, btnW, 50};
+    }
+    const int rowY = statusBarHeight + 318;
+    return {padX, rowY, 176, 52};
+}
+
+int tocDrawerTop(int width, int height) {
+    return width > height ? statusBarHeight : 176;
+}
+
+int tocRowHeight(int width, int height) {
+    return width > height ? 60 : 66;
+}
+
+int tocListTop(int width, int height) {
+    return tocDrawerTop(width, height) + 68;
+}
+
+int tocFooterTop(int height) {
+    return height - 66;
+}
+
+Rect tocPrevRect(int height) {
+    return {padX, tocFooterTop(height) + 6, 150, 50};
+}
+
+Rect tocNextRect(int width, int height) {
+    return {width - padX - 150, tocFooterTop(height) + 6, 150, 50};
+}
+
+std::string truncateNormal(const std::string &s, int maxW, const TextRenderer &text) {
+    if (text.measure(s) <= maxW) return s;
+    const int dotsW = text.measure("...");
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = (c >= 0xf0) ? 4 : (c >= 0xe0) ? 3 : (c >= 0xc0) ? 2 : 1;
+        if (i + len > s.size()) len = s.size() - i;
+        std::string next = out + s.substr(i, len);
+        if (text.measure(next) + dotsW > maxW) break;
+        out = std::move(next);
+        i += len;
+    }
+    return out + "...";
+}
+
 int powerDrawerTop(int width, int height) {
     const bool landscape = width > height;
     const int drawerH = landscape ? 172 : 324;
@@ -285,9 +337,28 @@ void drawDrawerButton(const Rect &r, const std::string &label, uint8_t fill,
 }
 } // namespace
 
-int controlHeight(int height, bool readingActive) {
+int controlHeight(int height, bool readingActive, bool hasToc) {
     if (!readingActive) return height / 3;
-    return height > 600 ? 430 : 292;
+    if (height <= 600) return 292;
+    return hasToc ? 446 : 430;
+}
+
+size_t tocPageSize(int width, int height) {
+    const int avail = tocFooterTop(height) - tocListTop(width, height);
+    const int rh = tocRowHeight(width, height);
+    return static_cast<size_t>(std::max(1, avail / rh));
+}
+
+int tocHitIndex(int x, int y, int width, int height, size_t tocPage, size_t totalItems) {
+    if (x < padX || x >= width - padX) return -1;
+    const int listTop = tocListTop(width, height);
+    const int footerTop = tocFooterTop(height);
+    if (y < listTop || y >= footerTop) return -1;
+    const int row = (y - listTop) / tocRowHeight(width, height);
+    const size_t perPage = tocPageSize(width, height);
+    if (row < 0 || static_cast<size_t>(row) >= perPage) return -1;
+    const size_t idx = tocPage * perPage + static_cast<size_t>(row);
+    return idx < totalItems ? static_cast<int>(idx) : -1;
 }
 
 void drawStatusBar(uint8_t *paper, int width, const status::Snapshot &snap,
@@ -359,8 +430,56 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
                  const ReadingContext &readingCtx, const TextRenderer &text) {
     if (overlay == Overlay::none) return;
 
+    if (overlay == Overlay::tocDrawer && readingCtx.toc) {
+        drawStatusBar(paper, width, snap, text);
+        const auto &toc = *readingCtx.toc;
+        const int top = tocDrawerTop(width, height);
+        char hdrBuf[64];
+        std::snprintf(hdrBuf, sizeof(hdrBuf), "章节目录（%u）", static_cast<unsigned>(toc.size()));
+        drawDrawerFrame(paper, width, height, top, hdrBuf, text);
+
+        const size_t perPage = tocPageSize(width, height);
+        const size_t totalPages = std::max<size_t>(1, (toc.size() + perPage - 1) / perPage);
+        const size_t curPage = std::min(readingCtx.tocPage, totalPages - 1);
+        const int listTop = tocListTop(width, height);
+        const int rh = tocRowHeight(width, height);
+
+        int activeIdx = -1;
+        for (size_t i = 0; i < toc.size(); ++i) {
+            if (toc[i].spineIndex <= readingCtx.currentSpine) activeIdx = static_cast<int>(i);
+        }
+
+        for (size_t r = 0; r < perPage && curPage * perPage + r < toc.size(); ++r) {
+            const size_t idx = curPage * perPage + r;
+            const int ry = listTop + static_cast<int>(r) * rh;
+            const bool isActive = (static_cast<int>(idx) == activeIdx);
+            if (isActive) {
+                epd_fill_rect({padX, ry + 2, width - 2 * padX, rh - 4}, 0xe8, paper);
+                epd_fill_rect({padX, ry + 8, 4, rh - 16}, 0x10, paper);
+            }
+            const int tx = padX + 16;
+            const std::string label = truncateNormal(toc[idx].title, width - 2 * padX - 28, text);
+            text.draw(label, tx, ry + (rh - 30) / 2);
+            epd_draw_hline(padX, ry + rh - 1, width - 2 * padX, 0xd8, paper);
+        }
+
+        const int ft = tocFooterTop(height);
+        epd_draw_hline(padX, ft, width - 2 * padX, 0xb0, paper);
+        if (curPage > 0) {
+            drawDrawerButton(tocPrevRect(height), "上一页", 0xff, text, paper);
+        }
+        if (curPage + 1 < totalPages) {
+            drawDrawerButton(tocNextRect(width, height), "下一页", 0xff, text, paper);
+        }
+        char pageBuf[32];
+        std::snprintf(pageBuf, sizeof(pageBuf), "%u / %u",
+                      static_cast<unsigned>(curPage + 1), static_cast<unsigned>(totalPages));
+        drawCenteredSmallIn(pageBuf, 0, width, ft + 20, text);
+        return;
+    }
+
     const bool readingActive = readingCtx.active;
-    const int panelH = controlHeight(height, readingActive);
+    const int panelH = controlHeight(height, readingActive, readingCtx.hasToc);
     epd_fill_rect({0, 0, width, panelH}, 0xff, paper);
     epd_fill_rect({0, panelH - 2, width, 2}, 0x20, paper);
     if (panelH < height) epd_draw_hline(0, panelH, width, 0xa0, paper);
@@ -373,7 +492,7 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
              "Wi-Fi", 0, snap, rotationLocked, text, paper);
     drawTile(controlTileRect(1, width, height, readingActive), rotationLocked, landscape,
              "旋转锁定", 1, snap, rotationLocked, text, paper);
-    drawTile(controlTileRect(2, width, height, readingActive), overlay != Overlay::control, landscape,
+    drawTile(controlTileRect(2, width, height, readingActive), overlay == Overlay::powerDrawer || overlay == Overlay::debugDrawer, landscape,
              "电源", 2, snap, rotationLocked, text, paper);
 
     if (readingActive) {
@@ -405,9 +524,30 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
         std::snprintf(infoBuf, sizeof(infoBuf), "第 %u 页 · %d%%",
                       static_cast<unsigned>(readingCtx.pageNumber), pct);
         if (landscape) {
-            const int infoLeft = padX + 68 + 3 * 116 + 2 * 8 + 24;
-            drawCenteredSmallIn(infoBuf, infoLeft, width - padX - infoLeft,
-                                sp0.y + (sp0.h - 22) / 2, text);
+            if (readingCtx.hasToc) {
+                drawSegmentButton(tocButtonRect(width, height), "目录",
+                                  overlay == Overlay::tocDrawer, text, paper);
+                const int infoLeft = padX + 68 + 3 * 116 + 2 * 8 + 16;
+                const int infoRight = tocButtonRect(width, height).x - 16;
+                if (infoRight > infoLeft + 60) {
+                    drawCenteredSmallIn(infoBuf, infoLeft, infoRight - infoLeft,
+                                        sp0.y + (sp0.h - 22) / 2, text);
+                }
+            } else {
+                const int infoLeft = padX + 68 + 3 * 116 + 2 * 8 + 24;
+                drawCenteredSmallIn(infoBuf, infoLeft, width - padX - infoLeft,
+                                    sp0.y + (sp0.h - 22) / 2, text);
+            }
+        } else if (readingCtx.hasToc) {
+            const Rect tb = tocButtonRect(width, height);
+            drawSegmentButton(tb, "章节目录", overlay == Overlay::tocDrawer, text, paper);
+            const int infoLeft = tb.x + tb.w + 16;
+            const int infoW = width - padX - infoLeft;
+            const std::string line = readingCtx.bookTitle.empty()
+                                         ? std::string(infoBuf)
+                                         : (truncateSmall(readingCtx.bookTitle, std::max(40, infoW - 110), text) +
+                                            " · " + infoBuf);
+            drawCenteredSmallIn(line, infoLeft, infoW, tb.y + (tb.h - 22) / 2, text);
         } else {
             const std::string line = readingCtx.bookTitle.empty()
                                          ? std::string(infoBuf)
@@ -436,7 +576,7 @@ bool inPowerTile(int x, int y, int width, int height, bool readingActive) {
     return controlTileRect(2, width, height, readingActive).contains(x, y);
 }
 
-Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingActive) {
+Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingActive, bool hasToc) {
     if (overlay == Overlay::none) return Hit::none;
 
     if (overlay == Overlay::powerDrawer) {
@@ -453,7 +593,18 @@ Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingAc
         return Hit::none;
     }
 
-    if (y >= controlHeight(height, readingActive)) return Hit::dismiss;
+    if (overlay == Overlay::tocDrawer) {
+        if (y < tocDrawerTop(width, height)) return Hit::dismiss;
+        if (y >= tocFooterTop(height)) {
+            if (tocPrevRect(height).contains(x, y)) return Hit::tocPrevPage;
+            if (tocNextRect(width, height).contains(x, y)) return Hit::tocNextPage;
+            return Hit::none;
+        }
+        if (y >= tocListTop(width, height)) return Hit::tocItem;
+        return Hit::none;
+    }
+
+    if (y >= controlHeight(height, readingActive, hasToc)) return Hit::dismiss;
     if (controlTileRect(0, width, height, readingActive).contains(x, y)) return Hit::toggleWifi;
     if (controlTileRect(1, width, height, readingActive).contains(x, y)) return Hit::toggleRotLock;
     if (controlTileRect(2, width, height, readingActive).contains(x, y)) return Hit::powerButton;
@@ -467,6 +618,7 @@ Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingAc
         if (spacingRect(1, width, height).contains(x, y)) return Hit::spacing1;
         if (spacingRect(2, width, height).contains(x, y)) return Hit::spacing2;
         if (headerToggleRect(width, height).contains(x, y)) return Hit::toggleHeader;
+        if (hasToc && tocButtonRect(width, height).contains(x, y)) return Hit::openToc;
     }
     return Hit::none;
 }
