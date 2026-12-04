@@ -35,18 +35,6 @@ void ensureDir(const char *path) {
     }
 }
 
-std::string cacheBasePath(const std::string &bookPath) {
-    unsigned char digest[32]{};
-    mbedtls_sha256(reinterpret_cast<const unsigned char *>(bookPath.data()),
-                   bookPath.size(), digest, 0);
-    char name[48];
-    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x",
-                  dataDir,
-                  digest[0], digest[1], digest[2], digest[3],
-                  digest[4], digest[5], digest[6], digest[7]);
-    return name;
-}
-
 std::string recordPathFor(const std::string &bookPath) {
     return cacheBasePath(bookPath) + ".dat";
 }
@@ -75,6 +63,18 @@ void ensureDirectories() {
     ensureDir(fontsDir);
     ensureDir(screensaversDir);
     ensureDir(dataDir);
+}
+
+std::string cacheBasePath(const std::string &bookPath) {
+    unsigned char digest[32]{};
+    mbedtls_sha256(reinterpret_cast<const unsigned char *>(bookPath.data()),
+                   bookPath.size(), digest, 0);
+    char name[48];
+    std::snprintf(name, sizeof(name), "%s/%02x%02x%02x%02x%02x%02x%02x%02x",
+                  dataDir,
+                  digest[0], digest[1], digest[2], digest[3],
+                  digest[4], digest[5], digest[6], digest[7]);
+    return name;
 }
 
 BookRecord loadRecord(const std::string &bookPath) {
