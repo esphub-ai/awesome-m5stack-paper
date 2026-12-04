@@ -19,6 +19,7 @@
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
 #include <dirent.h>
 #include <cmath>
 #include <cstring>
@@ -105,6 +106,21 @@ bool sleeping;
 bool rotationLocked;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
+
+void closeBook();
+
+void unmountCard(bool freeCustomFont = true) {
+    closeBook();
+    if (freeCustomFont && customFontBuf) {
+        hasCustomFont = false;
+        heap_caps_free(customFontBuf);
+        customFontBuf = nullptr;
+    }
+    if (card) {
+        esp_vfs_fat_sdcard_unmount("/sd", card);
+        card = nullptr;
+    }
+}
 
 bool mountCard() {
     if (card) return true;
@@ -500,15 +516,7 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelfPage = 0;
     DIR *dir = mountCard() ? opendir(directory.c_str()) : nullptr;
     if (!dir) {
-        if (customFontBuf) {
-            hasCustomFont = false;
-            heap_caps_free(customFontBuf);
-            customFontBuf = nullptr;
-        }
-        if (card) {
-            esp_vfs_fat_sdcard_unmount("/sd", card);
-            card = nullptr;
-        }
+        unmountCard(true);
         directory = storage::booksDir;
         errorPage(Issue::card, update);
         return;
@@ -1175,6 +1183,8 @@ void enterSleep() {
     screensaver::render(paper, rotation, width, height, cardReady, centered);
     papers3::refresh(papers3::Update::clean);
     papers3::releasePower();
+    // Unmount SD while sleeping: zero background SPI polling and safe card swap during standby.
+    unmountCard(true);
 }
 
 void enterScreenOff() {
@@ -1184,6 +1194,7 @@ void enterScreenOff() {
     beginPage();
     papers3::refresh(papers3::Update::clean);
     papers3::releasePower();
+    unmountCard(true);
 }
 
 void wake() {
@@ -1191,18 +1202,59 @@ void wake() {
     sleeping = false;
     overlay = panel::Overlay::none;
     ESP_LOGI("reader", "Waking from standby");
-    present(papers3::Update::normal, view != View::reading);
+    if (view == View::reading && !path.empty()) {
+        if (!mountCard()) {
+            directory = storage::booksDir;
+            errorPage(Issue::card, papers3::Update::normal);
+            return;
+        }
+        struct stat st{};
+        if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            openBook(path);
+        } else {
+            directory = storage::booksDir;
+            scan(0, papers3::Update::normal);
+        }
+        return;
+    }
+    if (view == View::shelf || view == View::error) {
+        const size_t prevShelfPage = (view == View::shelf) ? shelfPage : 0;
+        scan(prevShelfPage, papers3::Update::normal);
+        return;
+    }
+    present(papers3::Update::normal, true);
+}
+
+// Lightweight awake-only SD card hot-plug detector (PaperS3 has no hardware CD pin).
+// Returns true when a removal or insertion event changed the UI.
+bool pollSdHotplug() {
+    if (card) {
+        if (sdmmc_get_status(card) == ESP_OK) return false;
+        // Confirm once after a short debounce to avoid transient SPI hiccups.
+        vTaskDelay(pdMS_TO_TICKS(80));
+        if (sdmmc_get_status(card) == ESP_OK) return false;
+        ESP_LOGW("reader", "SD card removed while awake");
+        unmountCard(true);
+        directory = storage::booksDir;
+        errorPage(Issue::card, papers3::Update::normal);
+        return true;
+    }
+
+    if (mountCard()) {
+        ESP_LOGI("reader", "SD card inserted while awake");
+        overlay = panel::Overlay::none;
+        directory = storage::booksDir;
+        scan(0, papers3::Update::normal);
+        return true;
+    }
+    return false;
 }
 
 void powerOff() {
     ESP_LOGI("reader", "Powering off PaperS3");
     papers3::releasePower();
-    closeBook();
+    unmountCard(false);
     if (store) { nvs_close(store); store = 0; }
-    if (card) {
-        esp_vfs_fat_sdcard_unmount("/sd", card);
-        card = nullptr;
-    }
     vTaskDelay(pdMS_TO_TICKS(100));
     // PaperS3's power-hold latch requires pulses on GPIO44 to cut battery power.
     gpio_set_direction(powerHoldPin, GPIO_MODE_OUTPUT);
@@ -1264,6 +1316,7 @@ extern "C" void app_main() {
     bool ignoreTouchRelease = false;
     int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
     TickType_t lastPose = 0;
+    TickType_t lastSdPoll = lastContact;
     for (;;) {
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
         lgfx::touch_point_t touch{};
@@ -1280,6 +1333,7 @@ extern "C" void app_main() {
                 lastContact = now;
                 batteryIdleSince = now;
                 lastPose = now;
+                lastSdPoll = now;
                 ignoreTouchRelease = true;
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
@@ -1291,6 +1345,7 @@ extern "C" void app_main() {
                 lastContact = now;
                 batteryIdleSince = now;
                 lastPose = now;
+                lastSdPoll = now;
                 remote::reply(command, true);
                 while (remote::receive(command)) remote::reply(command, false);
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -1388,6 +1443,18 @@ extern "C" void app_main() {
             now = xTaskGetTickCount();
             lastContact = now;
             batteryIdleSince = now;
+        }
+        const TickType_t sdPollInterval = card ? pdMS_TO_TICKS(1500) : pdMS_TO_TICKS(2000);
+        if (!tracking && !pressed && view != View::fastTest &&
+            now - lastSdPoll >= sdPollInterval) {
+            lastSdPoll = now;
+            if (pollSdHotplug()) {
+                now = xTaskGetTickCount();
+                lastContact = now;
+                batteryIdleSince = now;
+                lastSdPoll = now;
+                continue;
+            }
         }
         if (!sleeping && !tracking && !pressed && now - lastContact >= sleepTimeout) {
             enterSleep();
