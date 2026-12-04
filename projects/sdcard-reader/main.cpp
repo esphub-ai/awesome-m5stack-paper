@@ -51,6 +51,10 @@ font::Pack uiAsciiPack;
 font::Pack customFontPack;
 uint8_t *customFontBuf;
 bool hasCustomFont;
+std::string selectedFontFile;
+std::vector<std::string> availableFontFiles;
+std::vector<std::string> fontDisplayLabels{"默认（霞鹜文楷）"};
+size_t fontPage;
 typeset::ReadingStyle readingStyle{};
 int currentProgressPermille;
 sdmmc_card_t *card;
@@ -109,12 +113,62 @@ lgfx::Touch_GT911 touchPanel;
 
 void closeBook();
 
-void unmountCard(bool freeCustomFont = true) {
-    closeBook();
-    if (freeCustomFont && customFontBuf) {
-        hasCustomFont = false;
+std::string stripFontExt(const std::string &name) {
+    if (name.size() > 4 && !strcasecmp(name.c_str() + name.size() - 4, ".bin")) {
+        return name.substr(0, name.size() - 4);
+    }
+    return name;
+}
+
+void freeCustomFontBuffer() {
+    hasCustomFont = false;
+    if (customFontBuf) {
         heap_caps_free(customFontBuf);
         customFontBuf = nullptr;
+    }
+}
+
+void refreshFontInventory() {
+    availableFontFiles = storage::listCustomFonts();
+    fontDisplayLabels.clear();
+    fontDisplayLabels.push_back("默认（霞鹜文楷）");
+    for (const auto &f : availableFontFiles) {
+        fontDisplayLabels.push_back(stripFontExt(f));
+    }
+}
+
+void applySelectedFont() {
+    freeCustomFontBuffer();
+    if (selectedFontFile.empty() || !card) return;
+    size_t customSize = 0;
+    customFontBuf = storage::loadCustomFontByName(selectedFontFile, &customSize);
+    if (!customFontBuf) return;
+    if (font::initPack(customFontBuf, customSize, customFontPack)) {
+        hasCustomFont = true;
+    } else {
+        freeCustomFontBuffer();
+    }
+}
+
+size_t activeFontIndex() {
+    if (!hasCustomFont || selectedFontFile.empty()) return 0;
+    for (size_t i = 0; i < availableFontFiles.size(); ++i) {
+        if (availableFontFiles[i] == selectedFontFile) return i + 1;
+    }
+    return 0;
+}
+
+std::string activeFontShortLabel() {
+    if (!hasCustomFont || selectedFontFile.empty()) return "文楷";
+    return stripFontExt(selectedFontFile);
+}
+
+void unmountCard(bool freeCustomFont = true) {
+    closeBook();
+    if (freeCustomFont) {
+        freeCustomFontBuffer();
+        availableFontFiles.clear();
+        fontDisplayLabels.assign(1, "默认（霞鹜文楷）");
     }
     if (card) {
         esp_vfs_fat_sdcard_unmount("/sd", card);
@@ -142,18 +196,8 @@ bool mountCard() {
     config.max_files = 8;
     if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
     storage::ensureDirectories();
-    if (!customFontBuf) {
-        size_t customSize = 0;
-        customFontBuf = storage::loadCustomFont(&customSize);
-        if (customFontBuf) {
-            if (font::initPack(customFontBuf, customSize, customFontPack)) {
-                hasCustomFont = true;
-            } else {
-                heap_caps_free(customFontBuf);
-                customFontBuf = nullptr;
-            }
-        }
-    }
+    refreshFontInventory();
+    if (!customFontBuf) applySelectedFont();
     return true;
 }
 
@@ -667,6 +711,21 @@ void saveReadingStyle() {
     nvs_commit(store);
 }
 
+void loadSelectedFontName() {
+    if (!store) return;
+    char buf[96]{};
+    size_t len = sizeof(buf);
+    if (nvs_get_str(store, "fontname", buf, &len) == ESP_OK) {
+        selectedFontFile = buf;
+    }
+}
+
+void saveSelectedFontName() {
+    if (!store) return;
+    nvs_set_str(store, "fontname", selectedFontFile.c_str());
+    nvs_commit(store);
+}
+
 panel::ReadingContext buildReadingContext() {
     panel::ReadingContext ctx{};
     ctx.active = (view == View::reading);
@@ -678,6 +737,10 @@ panel::ReadingContext buildReadingContext() {
     ctx.toc = ctx.hasToc ? &epubBook.toc() : nullptr;
     ctx.currentSpine = static_cast<uint32_t>(epubChapter);
     ctx.tocPage = tocPage;
+    ctx.activeFontLabel = activeFontShortLabel();
+    ctx.fontList = &fontDisplayLabels;
+    ctx.activeFontIndex = activeFontIndex();
+    ctx.fontPage = fontPage;
     return ctx;
 }
 
@@ -1025,6 +1088,20 @@ void turnTocPage(bool forward) {
     present(papers3::Update::normal, true);
 }
 
+void turnFontPage(bool forward) {
+    if (fontDisplayLabels.empty()) return;
+    const size_t perPage = panel::fontPageSize(width, height);
+    const size_t totalPages = std::max<size_t>(1, (fontDisplayLabels.size() + perPage - 1) / perPage);
+    if (forward) {
+        if (fontPage + 1 >= totalPages) return;
+        ++fontPage;
+    } else {
+        if (fontPage == 0) return;
+        --fontPage;
+    }
+    present(papers3::Update::normal, true);
+}
+
 void handleOverlayTap(int x, int y) {
     const bool readingActive = (view == View::reading);
     const bool hasToc = readingActive && isEpubBook && !epubBook.toc().empty();
@@ -1123,6 +1200,35 @@ void handleOverlayTap(int x, int y) {
             saveProgress();
         } else {
             errorPage(Issue::file);
+        }
+        return;
+    }
+    case panel::Hit::openFont: {
+        if (card) refreshFontInventory();
+        fontPage = activeFontIndex() / panel::fontPageSize(width, height);
+        overlay = panel::Overlay::fontDrawer;
+        present(papers3::Update::normal, true);
+        return;
+    }
+    case panel::Hit::fontPrevPage:
+        turnFontPage(false);
+        return;
+    case panel::Hit::fontNextPage:
+        turnFontPage(true);
+        return;
+    case panel::Hit::fontItem: {
+        const int idx = panel::fontHitIndex(x, y, width, height, fontPage, fontDisplayLabels.size());
+        if (idx < 0) return;
+        const std::string nextFile = (idx == 0) ? std::string() : availableFontFiles[static_cast<size_t>(idx - 1)];
+        overlay = panel::Overlay::none;
+        const bool changed = (nextFile != selectedFontFile) || (idx > 0 && !hasCustomFont);
+        if (changed) {
+            selectedFontFile = nextFile;
+            applySelectedFont();
+            saveSelectedFontName();
+            reflowCurrentReadingPage();
+        } else {
+            present(papers3::Update::normal, view != View::reading);
         }
         return;
     }
@@ -1303,6 +1409,7 @@ extern "C" void app_main() {
         ESP_LOGW("reader", "Unable to open bookmark storage");
     loadRotationLock();
     loadReadingStyle();
+    loadSelectedFontName();
     scan();
     // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
     // Stage 2: power off on battery after 1 hour idle.
@@ -1422,6 +1529,9 @@ extern "C" void app_main() {
                 } else if (overlay == panel::Overlay::tocDrawer &&
                            std::abs(ex - sx) >= 54 && std::abs(ex - sx) > std::abs(ey - sy)) {
                     turnTocPage(ex < sx);
+                } else if (overlay == panel::Overlay::fontDrawer &&
+                           std::abs(ex - sx) >= 54 && std::abs(ex - sx) > std::abs(ey - sy)) {
+                    turnFontPage(ex < sx);
                 } else if (travel <= 24) {
                     handleOverlayTap(ex, ey);
                     if (touchSampled()) ignoreTouchRelease = true;

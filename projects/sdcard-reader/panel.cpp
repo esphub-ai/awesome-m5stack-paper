@@ -217,7 +217,24 @@ Rect tocButtonRect(int width, int height) {
         return {width - padX - btnW, rowY, btnW, 50};
     }
     const int rowY = statusBarHeight + 318;
-    return {padX, rowY, 176, 52};
+    const int btnW = (width - 2 * padX - 12) / 2;
+    return {padX, rowY, btnW, 52};
+}
+
+Rect fontButtonRect(int width, int height, bool hasToc) {
+    const bool landscape = width > height;
+    if (landscape) {
+        const int rowY = statusBarHeight + 108;
+        const int btnW = 196;
+        return {width - padX - 176 - 12 - btnW, rowY, btnW, 50};
+    }
+    const int rowY = statusBarHeight + 318;
+    if (hasToc) {
+        const int tocW = (width - 2 * padX - 12) / 2;
+        const int left = padX + tocW + 12;
+        return {left, rowY, width - padX - left, 52};
+    }
+    return {padX, rowY, 212, 52};
 }
 
 int tocDrawerTop(int width, int height) {
@@ -340,7 +357,7 @@ void drawDrawerButton(const Rect &r, const std::string &label, uint8_t fill,
 int controlHeight(int height, bool readingActive, bool hasToc) {
     if (!readingActive) return height / 3;
     if (height <= 600) return 292;
-    return hasToc ? 446 : 430;
+    return hasToc ? 478 : 446;
 }
 
 size_t tocPageSize(int width, int height) {
@@ -359,6 +376,14 @@ int tocHitIndex(int x, int y, int width, int height, size_t tocPage, size_t tota
     if (row < 0 || static_cast<size_t>(row) >= perPage) return -1;
     const size_t idx = tocPage * perPage + static_cast<size_t>(row);
     return idx < totalItems ? static_cast<int>(idx) : -1;
+}
+
+size_t fontPageSize(int width, int height) {
+    return tocPageSize(width, height);
+}
+
+int fontHitIndex(int x, int y, int width, int height, size_t fontPage, size_t totalItems) {
+    return tocHitIndex(x, y, width, height, fontPage, totalItems);
 }
 
 void drawStatusBar(uint8_t *paper, int width, const status::Snapshot &snap,
@@ -478,6 +503,63 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
         return;
     }
 
+    if (overlay == Overlay::fontDrawer && readingCtx.fontList) {
+        drawStatusBar(paper, width, snap, text);
+        const auto &fonts = *readingCtx.fontList;
+        const int top = tocDrawerTop(width, height);
+        char hdrBuf[64];
+        std::snprintf(hdrBuf, sizeof(hdrBuf), "正文字体（%u）", static_cast<unsigned>(fonts.size()));
+        drawDrawerFrame(paper, width, height, top, hdrBuf, text);
+
+        const size_t perPage = fontPageSize(width, height);
+        const size_t totalPages = std::max<size_t>(1, (fonts.size() + perPage - 1) / perPage);
+        const size_t curPage = std::min(readingCtx.fontPage, totalPages - 1);
+        const int listTop = tocListTop(width, height);
+        const int rh = tocRowHeight(width, height);
+        auto drawSm = text.drawSmall ? text.drawSmall : text.draw;
+        auto measSm = text.measureSmall ? text.measureSmall : text.measure;
+
+        for (size_t r = 0; r < perPage && curPage * perPage + r < fonts.size(); ++r) {
+            const size_t idx = curPage * perPage + r;
+            const int ry = listTop + static_cast<int>(r) * rh;
+            const bool isActive = (idx == readingCtx.activeFontIndex);
+            if (isActive) {
+                epd_fill_rect({padX, ry + 2, width - 2 * padX, rh - 4}, 0xe8, paper);
+                epd_fill_rect({padX, ry + 8, 4, rh - 16}, 0x10, paper);
+            }
+            const int badgeW = isActive ? (measSm("当前") + 20) : 0;
+            const int tx = padX + 16;
+            const int maxLabelW = std::max(80, width - 2 * padX - 28 - badgeW);
+            const std::string label = truncateNormal(fonts[idx], maxLabelW, text);
+            text.draw(label, tx, ry + (rh - 30) / 2);
+            if (isActive) {
+                const int bw = measSm("当前");
+                drawSm("当前", width - padX - 16 - bw, ry + (rh - 22) / 2);
+            }
+            epd_draw_hline(padX, ry + rh - 1, width - 2 * padX, 0xd8, paper);
+        }
+
+        if (fonts.size() <= 1) {
+            const int hintY = listTop + rh + 28;
+            drawCenteredSmallIn("将 .bin 字体放入 SD 卡 /systems/fonts/ 即可切换",
+                                padX, width - 2 * padX, hintY, text);
+        }
+
+        const int ft = tocFooterTop(height);
+        epd_draw_hline(padX, ft, width - 2 * padX, 0xb0, paper);
+        if (curPage > 0) {
+            drawDrawerButton(tocPrevRect(height), "上一页", 0xff, text, paper);
+        }
+        if (curPage + 1 < totalPages) {
+            drawDrawerButton(tocNextRect(width, height), "下一页", 0xff, text, paper);
+        }
+        char pageBuf[32];
+        std::snprintf(pageBuf, sizeof(pageBuf), "%u / %u",
+                      static_cast<unsigned>(curPage + 1), static_cast<unsigned>(totalPages));
+        drawCenteredSmallIn(pageBuf, 0, width, ft + 20, text);
+        return;
+    }
+
     const bool readingActive = readingCtx.active;
     const int panelH = controlHeight(height, readingActive, readingCtx.hasToc);
     epd_fill_rect({0, 0, width, panelH}, 0xff, paper);
@@ -519,13 +601,20 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
                           readingCtx.style.showHeader ? "页眉 开" : "页眉 关",
                           readingCtx.style.showHeader, text, paper);
 
+        const Rect fb = fontButtonRect(width, height, readingCtx.hasToc);
+        const std::string fontBtnRaw = readingCtx.activeFontLabel.empty()
+                                           ? std::string("字体")
+                                           : ("字体·" + readingCtx.activeFontLabel);
+        const std::string fontBtnLabel = truncateNormal(fontBtnRaw, fb.w - 16, text);
+        drawSegmentButton(fb, fontBtnLabel, overlay == Overlay::fontDrawer, text, paper);
+
         char infoBuf[96];
         const int pct = (std::max(0, std::min(1000, readingCtx.progressPermille)) + 5) / 10;
         std::snprintf(infoBuf, sizeof(infoBuf), "第 %u 页 · %d%%",
                       static_cast<unsigned>(readingCtx.pageNumber), pct);
         if (landscape) {
             if (readingCtx.hasToc) {
-                drawSegmentButton(tocButtonRect(width, height), "目录",
+                drawSegmentButton(tocButtonRect(width, height), "章节目录",
                                   overlay == Overlay::tocDrawer, text, paper);
                 const int infoLeft = padX + 68 + 3 * 116 + 2 * 8 + 16;
                 const int infoRight = tocButtonRect(width, height).x - 16;
@@ -541,19 +630,19 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
         } else if (readingCtx.hasToc) {
             const Rect tb = tocButtonRect(width, height);
             drawSegmentButton(tb, "章节目录", overlay == Overlay::tocDrawer, text, paper);
-            const int infoLeft = tb.x + tb.w + 16;
+            const std::string line = readingCtx.bookTitle.empty()
+                                         ? std::string(infoBuf)
+                                         : (truncateSmall(readingCtx.bookTitle, width - 2 * padX - 150, text) +
+                                            "  ·  " + infoBuf);
+            drawCenteredSmallIn(line, padX, width - 2 * padX, tb.y + tb.h + 12, text);
+        } else {
+            const int infoLeft = fb.x + fb.w + 14;
             const int infoW = width - padX - infoLeft;
             const std::string line = readingCtx.bookTitle.empty()
                                          ? std::string(infoBuf)
                                          : (truncateSmall(readingCtx.bookTitle, std::max(40, infoW - 110), text) +
                                             " · " + infoBuf);
-            drawCenteredSmallIn(line, infoLeft, infoW, tb.y + (tb.h - 22) / 2, text);
-        } else {
-            const std::string line = readingCtx.bookTitle.empty()
-                                         ? std::string(infoBuf)
-                                         : (truncateSmall(readingCtx.bookTitle, width - 2 * padX - 150, text) +
-                                            "  ·  " + infoBuf);
-            drawCenteredSmallIn(line, padX, width - 2 * padX, panelH - 54, text);
+            drawCenteredSmallIn(line, infoLeft, infoW, fb.y + (fb.h - 22) / 2, text);
         }
     }
 
@@ -604,6 +693,17 @@ Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingAc
         return Hit::none;
     }
 
+    if (overlay == Overlay::fontDrawer) {
+        if (y < tocDrawerTop(width, height)) return Hit::dismiss;
+        if (y >= tocFooterTop(height)) {
+            if (tocPrevRect(height).contains(x, y)) return Hit::fontPrevPage;
+            if (tocNextRect(width, height).contains(x, y)) return Hit::fontNextPage;
+            return Hit::none;
+        }
+        if (y >= tocListTop(width, height)) return Hit::fontItem;
+        return Hit::none;
+    }
+
     if (y >= controlHeight(height, readingActive, hasToc)) return Hit::dismiss;
     if (controlTileRect(0, width, height, readingActive).contains(x, y)) return Hit::toggleWifi;
     if (controlTileRect(1, width, height, readingActive).contains(x, y)) return Hit::toggleRotLock;
@@ -618,6 +718,7 @@ Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingAc
         if (spacingRect(1, width, height).contains(x, y)) return Hit::spacing1;
         if (spacingRect(2, width, height).contains(x, y)) return Hit::spacing2;
         if (headerToggleRect(width, height).contains(x, y)) return Hit::toggleHeader;
+        if (fontButtonRect(width, height, hasToc).contains(x, y)) return Hit::openFont;
         if (hasToc && tocButtonRect(width, height).contains(x, y)) return Hit::openToc;
     }
     return Hit::none;

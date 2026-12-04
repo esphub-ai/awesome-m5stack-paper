@@ -11,6 +11,8 @@ enum class CharKind : uint8_t {
     cjk,
     latinWord,
     space,
+    breakAfterDash,
+    softHyphen,
     closeFullPunct,
     openFullPunct,
     otherNoStart,
@@ -85,10 +87,12 @@ bool isNoLineStart(uint32_t c) {
     switch (c) {
     case 0x2026: // …
     case 0x2014: // —
+    case 0x2013: // –
     case 0x2015: // ―
     case 0x00b7: // ·
     case 0x2022: // •
     case 0xff5e: // ～
+    case 0x00bb: // »
     case ',':
     case '.':
     case ';':
@@ -99,6 +103,8 @@ bool isNoLineStart(uint32_t c) {
     case ']':
     case '}':
     case '%':
+    case '-':
+    case '/':
         return true;
     default:
         return false;
@@ -112,17 +118,31 @@ bool isNoLineEnd(uint32_t c) {
     case '[':
     case '{':
     case '$':
+    case 0x00a3: // £
+    case 0x20ac: // €
     case 0x00a5: // ¥
     case 0xffe5: // ￥
+    case 0x00ab: // «
         return true;
     default:
         return false;
     }
 }
 
+bool isLatinLetter(uint32_t c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+    if (c >= 0x00c0 && c <= 0x00ff && c != 0x00d7 && c != 0x00f7) return true;
+    if (c >= 0x0100 && c <= 0x017f) return true;
+    return false;
+}
+
+bool isBreakAfterDash(uint32_t c) {
+    return c == '-' || c == '/' || c == 0x2010 || c == 0x2013 || c == 0x2014;
+}
+
 bool isLatinWordChar(uint32_t c) {
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
-    return c == '\'' || c == '-' || c == '_' || c == '+';
+    if (isLatinLetter(c) || (c >= '0' && c <= '9')) return true;
+    return c == '\'' || c == '_' || c == '+';
 }
 
 bool isCjkChar(uint32_t c) {
@@ -136,8 +156,97 @@ bool isLeadingWhitespace(uint32_t c) {
     return c == ' ' || c == '\t' || c == 0x3000 || c == 0xfeff;
 }
 
+bool isAsciiVowel(char c) {
+    switch (c) {
+    case 'a': case 'e': case 'i': case 'o': case 'u': case 'y':
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isDigraph(char a, char b) {
+    return (a == 't' && b == 'h') || (a == 'c' && b == 'h') ||
+           (a == 's' && b == 'h') || (a == 'p' && b == 'h') ||
+           (a == 'w' && b == 'h') || (a == 'q' && b == 'u') ||
+           (a == 'c' && b == 'k') || (a == 'n' && b == 'g') ||
+           (a == 'g' && b == 'h') || (a == 't' && b == 'r') ||
+           (a == 'd' && b == 'r') || (a == 'p' && b == 'r') ||
+           (a == 'b' && b == 'r') || (a == 'c' && b == 'r') ||
+           (a == 'g' && b == 'r') || (a == 'f' && b == 'r') ||
+           (a == 's' && (b == 't' || b == 'p' || b == 'c' || b == 'k'));
+}
+
+// Lightweight English hyphenation splitter for long alphabetic words (>= 8 letters).
+// Returns candidate character offsets (within word[0..len]) where a hyphen may be inserted.
+void findEnglishHyphenPoints(const std::vector<Item> &buf, size_t wordStart, size_t wordEnd,
+                             std::vector<size_t> &splits) {
+    splits.clear();
+    const size_t len = wordEnd - wordStart;
+    if (len < 8 || len > 40) return;
+
+    char w[44];
+    for (size_t i = 0; i < len; ++i) {
+        const uint32_t cp = buf[wordStart + i].cp;
+        if (cp >= 'A' && cp <= 'Z') w[i] = static_cast<char>(cp + 32);
+        else if (cp >= 'a' && cp <= 'z') w[i] = static_cast<char>(cp);
+        else return; // Only auto-hyphenate pure ASCII alphabetic words.
+    }
+    w[len] = '\0';
+
+    bool ok[44]{};
+
+    // Common English prefixes (min 3 letters left, min 3 right).
+    static constexpr const char *prefixes[] = {
+        "counter", "inter", "trans", "under", "super", "after", "over",
+        "anti", "auto", "down", "fore", "mega", "meta", "micro", "multi",
+        "semi", "sub", "pre", "pro", "con", "com", "dis", "mis", "non", "out",
+    };
+    for (const char *p : prefixes) {
+        const size_t pl = std::strlen(p);
+        if (pl >= 3 && len >= pl + 3 && std::memcmp(w, p, pl) == 0) {
+            ok[pl] = true;
+        }
+    }
+
+    // Common English suffixes.
+    static constexpr const char *suffixes[] = {
+        "ation", "ition", "tion", "sion", "ment", "ness", "able", "ible",
+        "less", "ally", "ical", "ward", "ship", "hood", "ance", "ence",
+        "ful", "ing", "ous", "ive", "ity", "ize", "ise",
+    };
+    for (const char *s : suffixes) {
+        const size_t sl = std::strlen(s);
+        if (sl >= 3 && len >= sl + 3 && std::memcmp(w + len - sl, s, sl) == 0) {
+            ok[len - sl] = true;
+        }
+    }
+
+    // VC-CV syllable boundary rule (e.g., "dif-fer", "hap-pen", "con-sid-er").
+    for (size_t i = 3; i + 3 <= len; ++i) {
+        const bool vPrev = isAsciiVowel(w[i - 2]);
+        const bool cLeft = !isAsciiVowel(w[i - 1]);
+        const bool cRight = !isAsciiVowel(w[i]);
+        const bool vNext = isAsciiVowel(w[i + 1]);
+        if (vPrev && cLeft && cRight && vNext && !isDigraph(w[i - 1], w[i])) {
+            ok[i] = true;
+        }
+    }
+
+    // Ensure both sides of every split contain at least one vowel.
+    for (size_t i = 3; i + 3 <= len; ++i) {
+        if (!ok[i]) continue;
+        bool leftV = false, rightV = false;
+        for (size_t a = 0; a < i; ++a) if (isAsciiVowel(w[a])) { leftV = true; break; }
+        for (size_t b = i; b < len; ++b) if (isAsciiVowel(w[b])) { rightV = true; break; }
+        if (leftV && rightV) splits.push_back(wordStart + i);
+    }
+}
+
 CharKind classify(uint32_t c) {
     if (c == ' ' || c == '\t') return CharKind::space;
+    if (c == 0x00ad) return CharKind::softHyphen;
+    if (isBreakAfterDash(c)) return CharKind::breakAfterDash;
     if (isCloseFullPunct(c)) return CharKind::closeFullPunct;
     if (isOpenFullPunct(c)) return CharKind::openFullPunct;
     if (isNoLineStart(c)) return CharKind::otherNoStart;
@@ -271,9 +380,9 @@ bool isParagraphStartOffset(TextSource &src, long startOffset) {
     return probe == 0;
 }
 
-// Lightweight chapter heading detector for standalone short lines (<= 28 codepoints).
+// Lightweight chapter heading detector for standalone short lines (<= 36 codepoints).
 bool looksLikeChapterHeading(const std::vector<Item> &items) {
-    if (items.empty() || items.size() > 28) return false;
+    if (items.empty() || items.size() > 36) return false;
     // Do not treat lines ending with normal sentence punctuation as headings.
     const uint32_t last = items.back().cp;
     if (last == 0x3002 || last == 0xff0c || last == 0xff1b || last == ',' || last == ';') {
@@ -292,7 +401,7 @@ bool looksLikeChapterHeading(const std::vector<Item> &items) {
         }
     }
 
-    // Check "Chapter " / "CHAPTER " / "Section " / "Part "
+    // Check English chapter/section labels.
     auto startsAscii = [&](const char *prefix) -> bool {
         const size_t n = std::strlen(prefix);
         if (items.size() < n) return false;
@@ -306,11 +415,31 @@ bool looksLikeChapterHeading(const std::vector<Item> &items) {
         return true;
     };
     if (startsAscii("chapter ") || startsAscii("part ") || startsAscii("section ") ||
-        startsAscii("prologue") || startsAscii("epilogue")) {
+        startsAscii("book ") || startsAscii("prologue") || startsAscii("epilogue") ||
+        startsAscii("preface") || startsAscii("foreword") || startsAscii("afterword") ||
+        startsAscii("introduction")) {
         return true;
     }
 
-    // Check common short Chinese section titles ("序言", "前言", "引子", "楔子", "尾声", "后记", "目录", "番外")
+    // Check standalone Roman numerals (I, II, III, IV, ... up to 7 chars, optional dot).
+    if (items.size() <= 8) {
+        bool allRoman = true;
+        int romanCount = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const uint32_t c = items[i].cp;
+            if (c == 'I' || c == 'V' || c == 'X' || c == 'L' || c == 'C') {
+                ++romanCount;
+            } else if (c == '.' && i + 1 == items.size() && romanCount > 0) {
+                continue;
+            } else {
+                allRoman = false;
+                break;
+            }
+        }
+        if (allRoman && romanCount > 0) return true;
+    }
+
+    // Check common short Chinese section titles.
     if (items.size() <= 12 && items.size() >= 2) {
         const uint32_t c0 = items[0].cp, c1 = items[1].cp;
         if ((c0 == 0x5e8f && (c1 == 0x8a00 || c1 == 0x5e55)) || // 序言 / 序幕
@@ -384,9 +513,21 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
     const PageMetrics m = computeMetrics(width, height, style);
     const int maxY = height - m.marginBottom;
     const int cjkLatinGap = std::max(3, (m.fontSize * 15 + 50) / 100);
+    const font::Glyph hyphenGlyph = resolveGlyph(pack, '-');
+    const int hyphenAdvance = font::scaledAdvance(hyphenGlyph, m.fontSize);
+
+    // Slightly tighter book-like leading for pure English prose paragraphs.
+    const uint8_t sp = style.spacingIndex < 3 ? style.spacingIndex : kDefaultSpacingIndex;
+    const int englishLinePitch = (sp == 0) ? ((m.fontSize * 138 + 50) / 100)
+                               : (sp == 2) ? ((m.fontSize * 174 + 50) / 100)
+                                           : ((m.fontSize * 154 + 50) / 100);
+    const int englishParaGap = (sp == 0) ? ((m.fontSize * 18 + 50) / 100)
+                             : (sp == 2) ? ((m.fontSize * 38 + 50) / 100)
+                                         : ((m.fontSize * 26 + 50) / 100);
 
     src.clearErr();
     bool atParaStart = isParagraphStartOffset(src, startOffset);
+    bool prevWasHeading = false;
     if (!src.seek(startOffset)) return -1;
 
     int y = m.marginTop;
@@ -395,7 +536,9 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
     bool hitEof = false;
 
     std::vector<Item> buf;
-    buf.reserve(96);
+    buf.reserve(128);
+    std::vector<size_t> hyphSplits;
+    hyphSplits.reserve(8);
 
     while (y + m.cellHeight <= maxY) {
         if (!src.seek(cursor)) return -1;
@@ -403,7 +546,7 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         bool explicitHeading = false;
 
         // When starting a paragraph, collapse empty lines and skip messy leading indentation
-        // so every paragraph gets clean, uniform 2-em typography.
+        // so every paragraph gets clean, uniform typography.
         if (atParaStart) {
             for (;;) {
                 const long pos = src.tell();
@@ -426,7 +569,6 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
                     if (c == '\n') explicitHeading = false;
                     continue;
                 }
-                // Found the first visible character of this paragraph.
                 cursor = pos;
                 if (!src.seek(cursor)) return -1;
                 break;
@@ -440,9 +582,9 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         bool reachedEof = false;
         long afterNewline = cursor;
         int accumWidth = 0;
-        const int readWidthCap = m.contentWidth + m.fontSize * 6;
+        const int readWidthCap = m.contentWidth + m.fontSize * 8;
 
-        while (buf.size() < 96 && accumWidth < readWidthCap) {
+        while (buf.size() < 128 && accumWidth < readWidthCap) {
             const long charStart = src.tell();
             int c = src.readUtf8();
             if (c == EOF) {
@@ -476,24 +618,31 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
             it.cp = cp;
             it.byteStart = charStart;
             it.byteEnd = charEnd;
-            it.glyph = resolveGlyph(pack, cp);
-            it.baseAdvance = font::scaledAdvance(it.glyph, m.fontSize);
-            if (cp == ' ') {
-                it.baseAdvance = std::max(it.baseAdvance, (m.fontSize * 30 + 50) / 100);
-            }
-            it.advance = it.baseAdvance;
             it.kind = classify(cp);
             it.noStart = isNoLineStart(cp);
             it.noEnd = isNoLineEnd(cp);
 
-            const float scale = static_cast<float>(m.fontSize) /
-                                static_cast<float>(std::max<uint16_t>(1, it.glyph.nominalSize));
-            if (it.glyph.width > 0) {
-                it.inkLeft = static_cast<int>(it.glyph.xOffset * scale);
-                it.inkRight = static_cast<int>((it.glyph.xOffset + it.glyph.width) * scale + 0.5f);
-            } else {
+            if (it.kind == CharKind::softHyphen) {
+                it.baseAdvance = 0;
+                it.advance = 0;
                 it.inkLeft = 0;
-                it.inkRight = it.baseAdvance;
+                it.inkRight = 0;
+            } else {
+                it.glyph = resolveGlyph(pack, cp);
+                it.baseAdvance = font::scaledAdvance(it.glyph, m.fontSize);
+                if (cp == ' ') {
+                    it.baseAdvance = std::max(it.baseAdvance, (m.fontSize * 27 + 50) / 100);
+                }
+                it.advance = it.baseAdvance;
+                const float scale = static_cast<float>(m.fontSize) /
+                                    static_cast<float>(std::max<uint16_t>(1, it.glyph.nominalSize));
+                if (it.glyph.width > 0) {
+                    it.inkLeft = static_cast<int>(it.glyph.xOffset * scale);
+                    it.inkRight = static_cast<int>((it.glyph.xOffset + it.glyph.width) * scale + 0.5f);
+                } else {
+                    it.inkLeft = 0;
+                    it.inkRight = it.baseAdvance;
+                }
             }
 
             accumWidth += it.baseAdvance;
@@ -501,10 +650,7 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         }
 
         if (buf.empty()) {
-            if (reachedEof) {
-                hitEof = true;
-                break;
-            }
+            if (reachedEof) { hitEof = true; break; }
             cursor = afterNewline;
             atParaStart = true;
             continue;
@@ -523,11 +669,19 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
             }
         }
 
+        // Detect whether this line/paragraph is pure English/Latin prose (no CJK characters).
+        int cjkCount = 0, latinCount = 0;
+        for (const auto &it : buf) {
+            if (it.kind == CharKind::cjk) ++cjkCount;
+            else if (isLatinLetter(it.cp)) ++latinCount;
+        }
+        const bool isEnglishLine = (cjkCount == 0 && latinCount >= 3);
+
         // Apply consecutive full-width punctuation kerning & CJK-Latin micro-spacing.
         for (size_t i = 0; i + 1 < buf.size(); ++i) {
             const CharKind a = buf[i].kind;
             const CharKind b = buf[i + 1].kind;
-            if (a == CharKind::closeFullPunct &&
+            if (!isEnglishLine && a == CharKind::closeFullPunct &&
                 (b == CharKind::closeFullPunct || b == CharKind::openFullPunct)) {
                 const int minTight = std::max(buf[i].inkRight + 2, (buf[i].baseAdvance * 55) / 100);
                 buf[i].advance = std::min(buf[i].baseAdvance,
@@ -538,64 +692,114 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
             }
         }
 
-        // Check for standalone short chapter heading (explicit EPUB <h1>-<h3> or TXT heuristic).
+        // Check for standalone short chapter heading (explicit EPUB <h1>-<h3> or heuristic).
         const bool isHeading = atParaStart && (reachedNewline || reachedEof) &&
-                               (explicitHeading ? (buf.size() <= 32) : looksLikeChapterHeading(buf));
+                               (explicitHeading ? (buf.size() <= 64) : looksLikeChapterHeading(buf));
         if (isHeading) {
             const int preGap = linesPainted > 0 ? (m.fontSize / 3) : 0;
+            const int headingMaxW = std::max(m.fontSize * 4, m.contentWidth - 14);
+            const int headingPitch = (m.fontSize * 135 + 50) / 100;
+
+            // Wrap long headings cleanly at word/dash boundaries (up to 3 lines).
+            struct HeadingSpan { size_t start, end; };
+            std::vector<HeadingSpan> hLines;
+            size_t pos = 0;
+            while (pos < buf.size() && hLines.size() < 3) {
+                while (pos < buf.size() && buf[pos].kind == CharKind::space) ++pos;
+                if (pos >= buf.size()) break;
+                int w = 0;
+                size_t end = pos;
+                size_t lastBreak = pos;
+                while (end < buf.size()) {
+                    const int adv = buf[end].advance;
+                    if (end > pos && w + adv > headingMaxW) break;
+                    w += adv;
+                    ++end;
+                    if (buf[end - 1].kind == CharKind::space ||
+                        buf[end - 1].kind == CharKind::breakAfterDash ||
+                        buf[end - 1].kind == CharKind::cjk) {
+                        lastBreak = end;
+                    }
+                }
+                if (end < buf.size() && lastBreak > pos && hLines.size() + 1 < 3) {
+                    end = lastBreak;
+                }
+                size_t trimEnd = end;
+                while (trimEnd > pos && buf[trimEnd - 1].kind == CharKind::space) --trimEnd;
+                hLines.push_back({pos, trimEnd});
+                pos = end;
+            }
+            const int numHLines = std::max(1, static_cast<int>(hLines.size()));
+            const int headingTotalH = (numHLines - 1) * headingPitch + m.cellHeight;
+
             // Orphan heading protection: ensure at least one body line can fit after the heading.
             if (linesPainted > 0 &&
-                y + preGap + m.linePitch + m.paraGap + m.cellHeight > maxY) {
+                y + preGap + headingTotalH + m.paraGap + m.cellHeight > maxY) {
                 cursor = lineRawStart;
                 break;
             }
             y += preGap;
             if (paint && draw.plot) {
                 if (draw.fillRect) {
-                    const int barH = std::max(18, (m.fontSize * 92) / 100);
-                    const int barY = y + std::max(0, (m.cellHeight - barH) / 2 - 2);
+                    const int singleBarH = std::max(18, (m.fontSize * 92) / 100);
+                    const int barY = y + std::max(0, (m.cellHeight - singleBarH) / 2 - 2);
+                    const int barH = (numHLines - 1) * headingPitch + singleBarH;
                     draw.fillRect(m.marginX, barY, 4, barH, 0x10, draw.ctx);
                 }
-                int penX = m.marginX + 14;
-                for (size_t i = 0; i < buf.size(); ++i) {
-                    if (penX + buf[i].baseAdvance > width - m.marginX) break;
-                    font::drawScaled(buf[i].glyph, penX, y, m.fontSize, !buf[i].glyph.compressed,
-                                     draw.plot, draw.ctx);
-                    penX += buf[i].advance;
+                for (size_t ln = 0; ln < hLines.size(); ++ln) {
+                    const int ly = y + static_cast<int>(ln) * headingPitch;
+                    int penX = m.marginX + 14;
+                    for (size_t i = hLines[ln].start; i < hLines[ln].end; ++i) {
+                        if (buf[i].kind == CharKind::softHyphen) continue;
+                        if (penX + buf[i].baseAdvance > width - m.marginX) break;
+                        font::drawScaled(buf[i].glyph, penX, ly, m.fontSize, !buf[i].glyph.compressed,
+                                         draw.plot, draw.ctx);
+                        penX += buf[i].advance;
+                    }
                 }
             }
-            y += m.linePitch + m.paraGap;
-            ++linesPainted;
+            y += (numHLines - 1) * headingPitch + m.linePitch + m.paraGap;
+            linesPainted += numHLines;
             cursor = afterNewline;
             atParaStart = true;
+            prevWasHeading = true;
             if (reachedEof) { hitEof = true; break; }
             continue;
         }
 
         // Standard prose line layout.
-        const int indent = atParaStart ? (m.fontSize * 2) : 0;
+        // Western books: no indent immediately after chapter heading, ~1.25em on subsequent paragraphs.
+        // Chinese books: uniform 2em paragraph indent.
+        int indent = 0;
+        if (atParaStart) {
+            if (isEnglishLine) {
+                indent = prevWasHeading ? 0 : ((m.fontSize * 125 + 50) / 100);
+            } else {
+                indent = m.fontSize * 2;
+            }
+        }
         const int lineLeft = m.marginX + indent;
         const int availWidth = m.contentWidth - indent;
 
-        // Slight optical pull-left when a line begins with an opening full-width bracket/quote.
+        // Slight optical pull-left when a CJK line begins with an opening full-width bracket/quote.
         int opticalLeadPull = 0;
-        if (buf[0].kind == CharKind::openFullPunct && buf[0].inkLeft > 4) {
+        if (!isEnglishLine && buf[0].kind == CharKind::openFullPunct && buf[0].inkLeft > 4) {
             opticalLeadPull = std::min(buf[0].inkLeft / 2, m.fontSize / 4);
         }
 
-        auto measureCount = [&](size_t n) -> int {
-            if (n == 0) return 0;
+        auto measureCount = [&](size_t n, bool appendHyphen = false) -> int {
+            if (n == 0) return appendHyphen ? hyphenAdvance : 0;
             int w = -opticalLeadPull;
             for (size_t i = 0; i + 1 < n; ++i) w += buf[i].advance;
-            // Last item uses baseAdvance (no trailing CJK-Latin gap at line end);
-            // for trailing closeFullPunct, align optically so the right margin looks flush.
             const Item &last = buf[n - 1];
-            if (last.kind == CharKind::closeFullPunct && last.inkRight < last.baseAdvance) {
+            if (!appendHyphen && !isEnglishLine &&
+                last.kind == CharKind::closeFullPunct && last.inkRight < last.baseAdvance) {
                 const int trailBlank = last.baseAdvance - last.inkRight;
                 w += last.baseAdvance - (trailBlank * 55) / 100;
             } else {
                 w += last.baseAdvance;
             }
+            if (appendHyphen) w += hyphenAdvance;
             return w;
         };
 
@@ -608,31 +812,81 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         }
 
         bool isParaEnd = (count == buf.size()) && (reachedNewline || reachedEof);
+        bool drawTrailingHyphen = false;
 
         if (!isParaEnd) {
-            // 1. Atomic English/number word wrap: never split mid-word if avoidable.
-            if (count < buf.size() &&
-                buf[count - 1].kind == CharKind::latinWord &&
-                buf[count].kind == CharKind::latinWord) {
+            // 1. Atomic English/Latin word wrap (respecting soft hyphens, explicit hyphens/dashes,
+            //    and automatic long-word hyphenation).
+            auto isWordPart = [&](size_t idx) -> bool {
+                const CharKind k = buf[idx].kind;
+                return k == CharKind::latinWord || k == CharKind::softHyphen;
+            };
+            if (count < buf.size() && isWordPart(count - 1) && isWordPart(count)) {
                 size_t wordStart = count - 1;
-                while (wordStart > 0 && buf[wordStart - 1].kind == CharKind::latinWord) {
-                    --wordStart;
+                while (wordStart > 0 && isWordPart(wordStart - 1)) --wordStart;
+                size_t wordEnd = count;
+                while (wordEnd < buf.size() && isWordPart(wordEnd)) ++wordEnd;
+
+                // First preference: break at an explicit soft hyphen (U+00AD) inside the word.
+                size_t softSplit = 0;
+                for (size_t k = count; k > wordStart; --k) {
+                    if (buf[k - 1].kind == CharKind::softHyphen &&
+                        measureCount(k, true) <= availWidth) {
+                        softSplit = k;
+                        break;
+                    }
                 }
-                if (wordStart > 0) count = wordStart;
+                if (softSplit > 0) {
+                    count = softSplit;
+                    drawTrailingHyphen = true;
+                } else {
+                    // Check whether wrapping the whole word leaves excessive slack (> 22% of line).
+                    size_t fallbackCount = wordStart;
+                    while (fallbackCount > 1 && buf[fallbackCount - 1].kind == CharKind::space) {
+                        --fallbackCount;
+                    }
+                    const int slackIfWrapped = (wordStart > 0) ? (availWidth - measureCount(fallbackCount))
+                                                               : availWidth;
+                    bool hyphenated = false;
+                    if (isEnglishLine && slackIfWrapped > (availWidth * 22) / 100) {
+                        findEnglishHyphenPoints(buf, wordStart, wordEnd, hyphSplits);
+                        for (auto it = hyphSplits.rbegin(); it != hyphSplits.rend(); ++it) {
+                            const size_t spIdx = *it;
+                            if (spIdx <= count && measureCount(spIdx, true) <= availWidth) {
+                                count = spIdx;
+                                drawTrailingHyphen = true;
+                                hyphenated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!hyphenated && wordStart > 0) {
+                        count = wordStart;
+                    }
+                }
+            }
+
+            // Keep multi-dash runs (e.g. "——") together as an indivisible unit.
+            if (!drawTrailingHyphen && count > 1 && count < buf.size() &&
+                buf[count - 1].kind == CharKind::breakAfterDash &&
+                buf[count].kind == CharKind::breakAfterDash &&
+                buf[count - 1].cp == buf[count].cp) {
+                size_t dashStart = count - 1;
+                while (dashStart > 0 && buf[dashStart - 1].cp == buf[count].cp) --dashStart;
+                if (dashStart > 0) count = dashStart;
             }
 
             // 2. Line-start kinsoku: keep closing/separator punctuation off the start of next line.
-            if (count < buf.size() && buf[count].noStart) {
+            if (!drawTrailingHyphen && count < buf.size() && buf[count].noStart) {
                 const Item &nextItem = buf[count];
                 const int wWithNext = measureCount(count + 1);
-                // Prefer gentle squeeze/hanging for a single closing fullwidth punctuation mark.
-                const bool canSqueeze = (nextItem.kind == CharKind::closeFullPunct ||
+                const bool canSqueeze = !isEnglishLine &&
+                                        (nextItem.kind == CharKind::closeFullPunct ||
                                          nextItem.kind == CharKind::otherNoStart) &&
                                         wWithNext <= availWidth + (m.fontSize * 38) / 100;
                 if (canSqueeze) {
                     ++count;
                 } else {
-                    // Otherwise pull the preceding character onto the next line with the punctuation.
                     int pulls = 0;
                     while (count > 1 && pulls < 2 && buf[count].noStart) {
                         --count;
@@ -640,27 +894,28 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
                     }
                     // If pulling back landed inside a Latin word, pull back to word start.
                     if (count > 1 && count < buf.size() &&
-                        buf[count - 1].kind == CharKind::latinWord &&
-                        buf[count].kind == CharKind::latinWord) {
+                        isWordPart(count - 1) && isWordPart(count)) {
                         size_t ws = count - 1;
-                        while (ws > 0 && buf[ws - 1].kind == CharKind::latinWord) --ws;
+                        while (ws > 0 && isWordPart(ws - 1)) --ws;
                         if (ws > 0) count = ws;
                     }
                 }
             }
 
             // 3. Line-end kinsoku: never strand an opening quote/bracket at the end of a line.
-            while (count > 1 && buf[count - 1].noEnd) {
-                --count;
+            if (!drawTrailingHyphen) {
+                while (count > 1 && buf[count - 1].noEnd) {
+                    --count;
+                }
             }
 
-            // Check if squeezing brought us to paragraph end.
             if (count == buf.size() && (reachedNewline || reachedEof)) {
                 isParaEnd = true;
+                drawTrailingHyphen = false;
             }
         }
 
-        // Advance past any single trailing ASCII space on a soft-wrapped line.
+        // Advance past any trailing ASCII spaces on a soft-wrapped line.
         size_t drawCount = count;
         long nextCursor = 0;
         if (isParaEnd) {
@@ -678,23 +933,37 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         }
 
         // Compute horizontal justification adjustments for non-final lines.
-        const int lineWidth = measureCount(drawCount);
-        int slack = availWidth - lineWidth;
+        const int lineWidth = measureCount(drawCount, drawTrailingHyphen);
+        const int slack = availWidth - lineWidth;
 
-        // Identify expandable/compressible gaps between items i and i+1.
         int gapCount = 0;
-        bool gapEligible[96]{};
+        bool gapEligible[128]{};
         if (!isParaEnd && drawCount >= 2) {
-            for (size_t i = 0; i + 1 < drawCount; ++i) {
-                const CharKind a = buf[i].kind;
-                const CharKind b = buf[i + 1].kind;
-                // Never stretch inside a Latin word, right after an opening punct, or right before a closing punct.
-                const bool insideLatin = (a == CharKind::latinWord && b == CharKind::latinWord);
-                const bool tightPunct = (a == CharKind::openFullPunct) ||
-                                        (b == CharKind::closeFullPunct);
-                if (!insideLatin && !tightPunct) {
-                    gapEligible[i] = true;
-                    ++gapCount;
+            if (isEnglishLine) {
+                // English typography: justify strictly at word spaces (and after em/en-dashes),
+                // never pulling apart letters or detaching punctuation from words.
+                for (size_t i = 0; i + 1 < drawCount; ++i) {
+                    if (buf[i].kind == CharKind::space ||
+                        (buf[i].kind == CharKind::breakAfterDash &&
+                         (buf[i].cp == 0x2014 || buf[i].cp == 0x2013))) {
+                        gapEligible[i] = true;
+                        ++gapCount;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i + 1 < drawCount; ++i) {
+                    const CharKind a = buf[i].kind;
+                    const CharKind b = buf[i + 1].kind;
+                    const bool insideLatin = (a == CharKind::latinWord && b == CharKind::latinWord);
+                    const bool attachedAsciiPunct =
+                        (a == CharKind::latinWord && b == CharKind::otherNoStart) ||
+                        (a == CharKind::otherNoEnd && b == CharKind::latinWord);
+                    const bool tightPunct = (a == CharKind::openFullPunct) ||
+                                            (b == CharKind::closeFullPunct);
+                    if (!insideLatin && !attachedAsciiPunct && !tightPunct) {
+                        gapEligible[i] = true;
+                        ++gapCount;
+                    }
                 }
             }
         }
@@ -702,13 +971,13 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
         int justifyDelta = 0;
         if (!isParaEnd && gapCount > 0) {
             if (slack > 0) {
-                // Cap stretching so an early English word-wrap doesn't create awkward gaps.
-                const int maxStretch = std::max(m.fontSize * 2, gapCount * (m.fontSize / 3));
+                const int maxStretch = isEnglishLine
+                                           ? std::max(m.fontSize * 3, gapCount * ((m.fontSize * 4) / 5))
+                                           : std::max(m.fontSize * 2, gapCount * (m.fontSize / 3));
                 if (slack <= maxStretch) {
                     justifyDelta = slack;
                 }
-            } else if (slack < 0) {
-                // Gently compress gaps when a hanging punctuation was squeezed onto the line.
+            } else if (slack < 0 && !isEnglishLine) {
                 const int maxShrink = gapCount * std::max(2, m.fontSize / 12);
                 justifyDelta = -std::min(-slack, maxShrink);
             }
@@ -719,13 +988,12 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
             int gapIdx = 0;
             for (size_t i = 0; i < drawCount; ++i) {
                 const Item &it = buf[i];
-                if (it.cp != ' ') {
+                if (it.cp != ' ' && it.kind != CharKind::softHyphen) {
                     font::drawScaled(it.glyph, penX, y, m.fontSize, !it.glyph.compressed,
                                      draw.plot, draw.ctx);
                 }
                 int adv = (i + 1 < drawCount) ? it.advance : it.baseAdvance;
                 if (i + 1 < drawCount && gapEligible[i] && justifyDelta != 0) {
-                    // Integer Bresenham distribution across eligible gaps.
                     const int d0 = (justifyDelta * gapIdx) / gapCount;
                     const int d1 = (justifyDelta * (gapIdx + 1)) / gapCount;
                     adv += (d1 - d0);
@@ -733,13 +1001,18 @@ long layoutSource(TextSource &src, long startOffset, int width, int height,
                 }
                 penX += adv;
             }
+            if (drawTrailingHyphen) {
+                font::drawScaled(hyphenGlyph, penX, y, m.fontSize, !hyphenGlyph.compressed,
+                                 draw.plot, draw.ctx);
+            }
         }
 
-        y += m.linePitch;
-        if (isParaEnd) y += m.paraGap;
+        y += isEnglishLine ? englishLinePitch : m.linePitch;
+        if (isParaEnd) y += isEnglishLine ? englishParaGap : m.paraGap;
         ++linesPainted;
         cursor = nextCursor;
         atParaStart = isParaEnd;
+        prevWasHeading = false;
 
         if (isParaEnd && reachedEof) {
             hitEof = true;

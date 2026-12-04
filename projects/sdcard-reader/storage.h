@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace storage {
 constexpr char booksDir[] = "/sd/books";
@@ -33,7 +34,14 @@ bool saveRecord(const std::string &bookPath, BookRecord &record);
 // Return deterministic cache path base under /sd/systems/data/<hash16> (without extension).
 std::string cacheBasePath(const std::string &bookPath);
 
-// Scan /sd/systems/fonts for a valid pre-baked glyph pack (.bin) and load it into PSRAM.
+// List valid font pack filenames (.bin) available under /sd/systems/fonts/, sorted by name.
+std::vector<std::string> listCustomFonts();
+
+// Load a specific pre-baked glyph pack (.bin) by filename from /sd/systems/fonts/ into PSRAM.
+// Writes loaded byte length to outSize when non-null; returns nullptr if missing or invalid.
+uint8_t *loadCustomFontByName(const std::string &filename, size_t *outSize = nullptr);
+
+// Scan /sd/systems/fonts for the first valid pre-baked glyph pack (.bin) and load it into PSRAM.
 // Supports both RFNT v2 compressed packs and legacy 24x30 packs.
 // Writes loaded byte length to outSize when non-null; returns nullptr if none is valid.
 uint8_t *loadCustomFont(size_t *outSize = nullptr);

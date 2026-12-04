@@ -11,7 +11,7 @@
 namespace panel {
 constexpr int statusBarHeight = 46;
 
-enum class Overlay { none, control, powerDrawer, debugDrawer, tocDrawer };
+enum class Overlay { none, control, powerDrawer, debugDrawer, tocDrawer, fontDrawer };
 
 enum class Hit {
     none,
@@ -35,6 +35,10 @@ enum class Hit {
     tocPrevPage,
     tocNextPage,
     tocItem,
+    openFont,
+    fontPrevPage,
+    fontNextPage,
+    fontItem,
 };
 
 struct TextRenderer {
@@ -54,6 +58,10 @@ struct ReadingContext {
     const std::vector<epub::TocItem> *toc = nullptr;
     uint32_t currentSpine = 0;
     size_t tocPage = 0;
+    std::string activeFontLabel;
+    const std::vector<std::string> *fontList = nullptr;
+    size_t activeFontIndex = 0;
+    size_t fontPage = 0;
 };
 
 // Draw the top status bar (time, Wi-Fi state, battery level/charging).
@@ -82,6 +90,12 @@ size_t tocPageSize(int width, int height);
 
 // Resolve a tapped TOC item index when hitTest returned Hit::tocItem; returns -1 if out of bounds.
 int tocHitIndex(int x, int y, int width, int height, size_t tocPage, size_t totalItems);
+
+// Return how many font entries fit on one page of the font drawer.
+size_t fontPageSize(int width, int height);
+
+// Resolve a tapped font item index when hitTest returned Hit::fontItem; returns -1 if out of bounds.
+int fontHitIndex(int x, int y, int width, int height, size_t fontPage, size_t totalItems);
 
 // Check whether (x, y) is inside the Power tile of the control panel (for long-press).
 bool inPowerTile(int x, int y, int width, int height, bool readingActive);
