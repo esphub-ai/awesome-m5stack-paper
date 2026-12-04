@@ -50,8 +50,10 @@ void decodeBitmap(const Glyph &g, bool applyLegacyLut, uint8_t *out) {
     //   10     -> 0  (black)
     //   11vvvv -> vvvv (4-bit gray)
     const uint8_t *src = g.data;
-    int bitPos = 0;
+    const size_t maxBits = g.dataBytes ? g.dataBytes * 8 : SIZE_MAX;
+    size_t bitPos = 0;
     auto nextBit = [&]() -> uint8_t {
+        if (bitPos >= maxBits) return 0;
         const uint8_t b = (src[bitPos >> 3] >> (7 - (bitPos & 7))) & 1u;
         ++bitPos;
         return b;
@@ -179,8 +181,11 @@ bool lookup(const Pack &pack, unsigned codepoint, Glyph &out) {
         out.nominalSize = pack.nominalSize;
         out.lineHeight = pack.lineHeight;
         out.baseline = pack.baseline;
+        const uint32_t offset = readU32(rec + 8);
+        if (pack.size > 0 && offset >= pack.size) return false;
         out.compressed = true;
-        out.data = pack.bytes + readU32(rec + 8);
+        out.data = pack.bytes + offset;
+        out.dataBytes = pack.size > 0 ? (pack.size - offset) : 0;
         return true;
     }
 
@@ -208,6 +213,7 @@ bool lookup(const Pack &pack, unsigned codepoint, Glyph &out) {
     out.baseline = 23;
     out.compressed = false;
     out.data = rec + 3;
+    out.dataBytes = legacyStride - 3;
     return true;
 }
 
@@ -239,8 +245,10 @@ void draw1x(const Glyph &g, int penX, int cellY, bool applyLegacyLut,
     }
 
     const uint8_t *src = g.data;
-    int bitPos = 0;
+    const size_t maxBits = g.dataBytes ? g.dataBytes * 8 : SIZE_MAX;
+    size_t bitPos = 0;
     auto nextBit = [&]() -> uint8_t {
+        if (bitPos >= maxBits) return 0;
         const uint8_t b = (src[bitPos >> 3] >> (7 - (bitPos & 7))) & 1u;
         ++bitPos;
         return b;

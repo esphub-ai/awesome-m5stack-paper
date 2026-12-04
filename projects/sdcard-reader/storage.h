@@ -40,9 +40,4 @@ std::vector<std::string> listCustomFonts();
 // Load a specific pre-baked glyph pack (.bin) by filename from /sd/systems/fonts/ into PSRAM.
 // Writes loaded byte length to outSize when non-null; returns nullptr if missing or invalid.
 uint8_t *loadCustomFontByName(const std::string &filename, size_t *outSize = nullptr);
-
-// Scan /sd/systems/fonts for the first valid pre-baked glyph pack (.bin) and load it into PSRAM.
-// Supports both RFNT v2 compressed packs and legacy 24x30 packs.
-// Writes loaded byte length to outSize when non-null; returns nullptr if none is valid.
-uint8_t *loadCustomFont(size_t *outSize = nullptr);
 }

@@ -69,7 +69,6 @@ private:
     bool parseOpf(const std::string &opfPath, std::string &ncxPath, std::string &navPath);
     void parseNavToc(const std::string &navPath);
     void parseNcxToc(const std::string &ncxPath);
-    void probeFallbackCover();
     void finalizeToc();
     int findSpineIndex(const std::string &resolvedPath) const;
 
