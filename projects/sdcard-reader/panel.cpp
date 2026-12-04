@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace panel {
 namespace {
@@ -19,6 +20,35 @@ void drawCenteredIn(const std::string &s, int left, int w, int y, const TextRend
     const int tw = text.measure(s);
     const int x = left + std::max(0, (w - tw) / 2);
     text.draw(s, x, y);
+}
+
+void drawCenteredSmallIn(const std::string &s, int left, int w, int y, const TextRenderer &text) {
+    if (!text.drawSmall || !text.measureSmall) {
+        drawCenteredIn(s, left, w, y, text);
+        return;
+    }
+    const int tw = text.measureSmall(s);
+    const int x = left + std::max(0, (w - tw) / 2);
+    text.drawSmall(s, x, y);
+}
+
+std::string truncateSmall(const std::string &s, int maxW, const TextRenderer &text) {
+    auto meas = text.measureSmall ? text.measureSmall : text.measure;
+    if (meas(s) <= maxW) return s;
+    const int dotsW = meas("...");
+    std::string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        // Advance one UTF-8 codepoint.
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = (c >= 0xf0) ? 4 : (c >= 0xe0) ? 3 : (c >= 0xc0) ? 2 : 1;
+        if (i + len > s.size()) len = s.size() - i;
+        std::string next = out + s.substr(i, len);
+        if (meas(next) + dotsW > maxW) break;
+        out = std::move(next);
+        i += len;
+    }
+    return out + "...";
 }
 
 void drawThickRect(const Rect &r, int thickness, uint8_t color, uint8_t *paper) {
@@ -97,15 +127,86 @@ void drawBatteryIcon(int x, int y, int pct, bool charging, uint8_t *paper) {
     }
 }
 
-Rect controlTileRect(int index, int width, int height) {
-    const int panelH = controlHeight(height);
-    const int bodyTop = statusBarHeight;
-    const int bodyH = panelH - bodyTop;
+// Compact battery icon (28x13 body + 2px nub) for the minimal reading header.
+void drawCompactBatteryIcon(int x, int y, int pct, bool charging, uint8_t *paper) {
+    epd_draw_rect({x, y, 28, 13}, 0x40, paper);
+    epd_fill_rect({x + 28, y + 3, 2, 7}, 0x40, paper);
+    if (pct >= 0) {
+        const int clamped = std::max(0, std::min(100, pct));
+        const int fillW = (clamped * 24 + 50) / 100;
+        if (fillW > 0) {
+            const uint8_t fill = clamped <= 15 ? 0x80 : 0x30;
+            epd_fill_rect({x + 2, y + 2, fillW, 9}, fill, paper);
+        }
+    }
+    if (charging) {
+        const int cx = x - 7, cy = y + 6;
+        epd_draw_hline(cx - 3, cy, 7, 0x30, paper);
+        epd_draw_vline(cx, cy - 3, 7, 0x30, paper);
+    }
+}
+
+Rect controlTileRect(int index, int width, int height, bool readingActive) {
     const int tileW = (width - 2 * padX - 2 * tileGap) / 3;
     const bool landscape = width > height;
+    if (readingActive) {
+        if (landscape) {
+            return {padX + index * (tileW + tileGap), statusBarHeight + 12, tileW, 74};
+        }
+        return {padX + index * (tileW + tileGap), statusBarHeight + 14, tileW, 132};
+    }
+    const int panelH = controlHeight(height, false);
+    const int bodyTop = statusBarHeight;
+    const int bodyH = panelH - bodyTop;
     const int tileH = landscape ? std::min(92, bodyH - 38) : std::min(176, bodyH - 86);
     const int tileY = bodyTop + (bodyH - tileH) / 2 - (landscape ? 6 : 8);
     return {padX + index * (tileW + tileGap), tileY, tileW, tileH};
+}
+
+// Typography controls layout (only visible when readingActive == true).
+Rect fontSizeRect(int index, int width, int height) {
+    const bool landscape = width > height;
+    constexpr int labelW = 68;
+    constexpr int gap = 8;
+    if (landscape) {
+        const int rowY = statusBarHeight + 108;
+        const int left = padX + labelW;
+        const int btnW = 104;
+        return {left + index * (btnW + gap), rowY, btnW, 50};
+    }
+    const int rowY = statusBarHeight + 178;
+    const int left = padX + labelW;
+    const int avail = width - padX - left;
+    const int btnW = (avail - 3 * gap) / 4;
+    return {left + index * (btnW + gap), rowY, btnW, 56};
+}
+
+Rect spacingRect(int index, int width, int height) {
+    const bool landscape = width > height;
+    constexpr int labelW = 68;
+    constexpr int gap = 8;
+    if (landscape) {
+        const int rowY = statusBarHeight + 170;
+        const int left = padX + labelW;
+        const int btnW = 116;
+        return {left + index * (btnW + gap), rowY, btnW, 50};
+    }
+    const int rowY = statusBarHeight + 248;
+    const int left = padX + labelW;
+    const int btnW = 84;
+    return {left + index * (btnW + gap), rowY, btnW, 56};
+}
+
+Rect headerToggleRect(int width, int height) {
+    const bool landscape = width > height;
+    if (landscape) {
+        const int rowY = statusBarHeight + 108;
+        const int btnW = 176;
+        return {width - padX - btnW, rowY, btnW, 50};
+    }
+    const int rowY = statusBarHeight + 248;
+    const int left = padX + 68 + 3 * 84 + 2 * 8 + 14;
+    return {left, rowY, width - padX - left, 56};
 }
 
 int powerDrawerTop(int width, int height) {
@@ -140,20 +241,30 @@ void drawTile(const Rect &r, bool active, bool landscape, const std::string &tit
     drawThickRect(r, active ? 2 : 1, active ? 0x20 : 0x70, paper);
 
     if (landscape) {
-        const int icx = r.x + 56;
+        const int icx = r.x + 54;
         const int icy = r.y + r.h / 2;
-        if (iconKind == 0) drawWifiIcon(icx, icy + 11, 22, snap.wifiEnabled, snap.wifiConnected, paper);
-        else if (iconKind == 1) drawRotationIcon(icx, icy, 18, rotLocked, paper);
-        else drawPowerIcon(icx, icy, 18, paper);
-        text.draw(title, r.x + 98, r.y + (r.h - 30) / 2);
+        if (iconKind == 0) drawWifiIcon(icx, icy + 10, 20, snap.wifiEnabled, snap.wifiConnected, paper);
+        else if (iconKind == 1) drawRotationIcon(icx, icy, 17, rotLocked, paper);
+        else drawPowerIcon(icx, icy, 17, paper);
+        text.draw(title, r.x + 94, r.y + (r.h - 30) / 2);
     } else {
         const int icx = r.x + r.w / 2;
-        const int icy = r.y + 58;
-        if (iconKind == 0) drawWifiIcon(icx, icy + 14, 28, snap.wifiEnabled, snap.wifiConnected, paper);
-        else if (iconKind == 1) drawRotationIcon(icx, icy, 23, rotLocked, paper);
-        else drawPowerIcon(icx, icy, 23, paper);
-        drawCenteredIn(title, r.x, r.w, r.y + 116, text);
+        const int icy = r.y + (r.h >= 150 ? 58 : 44);
+        const int iconScale = r.h >= 150 ? 28 : 24;
+        const int iconR = r.h >= 150 ? 23 : 19;
+        if (iconKind == 0) drawWifiIcon(icx, icy + iconScale / 2, iconScale, snap.wifiEnabled, snap.wifiConnected, paper);
+        else if (iconKind == 1) drawRotationIcon(icx, icy, iconR, rotLocked, paper);
+        else drawPowerIcon(icx, icy, iconR, paper);
+        const int labelY = r.y + (r.h >= 150 ? 116 : r.h - 42);
+        drawCenteredIn(title, r.x, r.w, labelY, text);
     }
+}
+
+void drawSegmentButton(const Rect &r, const std::string &label, bool active,
+                       const TextRenderer &text, uint8_t *paper) {
+    epd_fill_rect({r.x, r.y, r.w, r.h}, active ? 0xe0 : 0xff, paper);
+    drawThickRect(r, active ? 2 : 1, active ? 0x20 : 0x80, paper);
+    drawCenteredIn(label, r.x, r.w, r.y + (r.h - 30) / 2, text);
 }
 
 void drawDrawerFrame(uint8_t *paper, int width, int height, int top,
@@ -172,10 +283,11 @@ void drawDrawerButton(const Rect &r, const std::string &label, uint8_t fill,
     drawThickRect(r, 1, 0x30, paper);
     drawCenteredIn(label, r.x, r.w, r.y + (r.h - 30) / 2, text);
 }
-}
+} // namespace
 
-int controlHeight(int height) {
-    return height / 3;
+int controlHeight(int height, bool readingActive) {
+    if (!readingActive) return height / 3;
+    return height > 600 ? 430 : 292;
 }
 
 void drawStatusBar(uint8_t *paper, int width, const status::Snapshot &snap,
@@ -194,12 +306,61 @@ void drawStatusBar(uint8_t *paper, int width, const status::Snapshot &snap,
     drawWifiIcon(wifiCx, 32, 18, snap.wifiEnabled, snap.wifiConnected, paper);
 }
 
+void drawReadingHeader(uint8_t *paper, int width, int marginX,
+                       const status::Snapshot &snap,
+                       const std::string &bookTitle, int progressPermille,
+                       const TextRenderer &text) {
+    auto drawSm = text.drawSmall ? text.drawSmall : text.draw;
+    auto measSm = text.measureSmall ? text.measureSmall : text.measure;
+
+    const int clampedPermille = std::max(0, std::min(1000, progressPermille));
+    const int pct = (clampedPermille + 5) / 10;
+    const int textY = 12;
+
+    // Left: compact wall-clock time.
+    const std::string timeStr = snap.timeText;
+    drawSm(timeStr, marginX, textY);
+    const int leftEdge = marginX + measSm(timeStr) + 16;
+
+    // Right: compact battery icon + percentage.
+    const int batX = width - marginX - 30;
+    drawCompactBatteryIcon(batX, 17, snap.batteryPct, snap.charging, paper);
+
+    char pctBuf[16];
+    std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+    const int pctW = measSm(pctBuf);
+    const int pctX = batX - (snap.charging ? 18 : 10) - pctW;
+    drawSm(pctBuf, pctX, textY);
+
+    // Center: truncated book title.
+    const int rightEdge = pctX - 14;
+    const int availTitleW = std::max(0, rightEdge - leftEdge);
+    if (availTitleW >= 40 && !bookTitle.empty()) {
+        const std::string title = truncateSmall(bookTitle, availTitleW, text);
+        const int tw = measSm(title);
+        int tx = (width - tw) / 2;
+        if (tx < leftEdge) tx = leftEdge;
+        if (tx + tw > rightEdge) tx = std::max(leftEdge, rightEdge - tw);
+        drawSm(title, tx, textY);
+    }
+
+    // Hairline progress bar directly beneath the header.
+    const int trackX = marginX;
+    const int trackW = width - 2 * marginX;
+    epd_draw_hline(trackX, 44, trackW, 0xc0, paper);
+    const int fillW = (trackW * clampedPermille + 500) / 1000;
+    if (fillW > 0) {
+        epd_fill_rect({trackX, 43, fillW, 3}, 0x20, paper);
+    }
+}
+
 void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
                  const status::Snapshot &snap, bool rotationLocked,
-                 const TextRenderer &text) {
+                 const ReadingContext &readingCtx, const TextRenderer &text) {
     if (overlay == Overlay::none) return;
 
-    const int panelH = controlHeight(height);
+    const bool readingActive = readingCtx.active;
+    const int panelH = controlHeight(height, readingActive);
     epd_fill_rect({0, 0, width, panelH}, 0xff, paper);
     epd_fill_rect({0, panelH - 2, width, 2}, 0x20, paper);
     if (panelH < height) epd_draw_hline(0, panelH, width, 0xa0, paper);
@@ -208,12 +369,53 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
     drawStatusBar(paper, width, snap, text);
 
     const bool landscape = width > height;
-    drawTile(controlTileRect(0, width, height), snap.wifiEnabled, landscape,
+    drawTile(controlTileRect(0, width, height, readingActive), snap.wifiEnabled, landscape,
              "Wi-Fi", 0, snap, rotationLocked, text, paper);
-    drawTile(controlTileRect(1, width, height), rotationLocked, landscape,
+    drawTile(controlTileRect(1, width, height, readingActive), rotationLocked, landscape,
              "旋转锁定", 1, snap, rotationLocked, text, paper);
-    drawTile(controlTileRect(2, width, height), overlay != Overlay::control, landscape,
+    drawTile(controlTileRect(2, width, height, readingActive), overlay != Overlay::control, landscape,
              "电源", 2, snap, rotationLocked, text, paper);
+
+    if (readingActive) {
+        const int divY = landscape ? (statusBarHeight + 96) : (statusBarHeight + 162);
+        epd_draw_hline(padX, divY, width - 2 * padX, 0xc0, paper);
+
+        static constexpr const char *sizeLabels[4] = {"小", "中", "大", "特大"};
+        const Rect sz0 = fontSizeRect(0, width, height);
+        text.draw("字号", padX, sz0.y + (sz0.h - 30) / 2);
+        for (int i = 0; i < 4; ++i) {
+            drawSegmentButton(fontSizeRect(i, width, height), sizeLabels[i],
+                              readingCtx.style.sizeIndex == i, text, paper);
+        }
+
+        static constexpr const char *spacingLabels[3] = {"紧", "适中", "松"};
+        const Rect sp0 = spacingRect(0, width, height);
+        text.draw("行距", padX, sp0.y + (sp0.h - 30) / 2);
+        for (int i = 0; i < 3; ++i) {
+            drawSegmentButton(spacingRect(i, width, height), spacingLabels[i],
+                              readingCtx.style.spacingIndex == i, text, paper);
+        }
+
+        drawSegmentButton(headerToggleRect(width, height),
+                          readingCtx.style.showHeader ? "页眉 开" : "页眉 关",
+                          readingCtx.style.showHeader, text, paper);
+
+        char infoBuf[96];
+        const int pct = (std::max(0, std::min(1000, readingCtx.progressPermille)) + 5) / 10;
+        std::snprintf(infoBuf, sizeof(infoBuf), "第 %u 页 · %d%%",
+                      static_cast<unsigned>(readingCtx.pageNumber), pct);
+        if (landscape) {
+            const int infoLeft = padX + 68 + 3 * 116 + 2 * 8 + 24;
+            drawCenteredSmallIn(infoBuf, infoLeft, width - padX - infoLeft,
+                                sp0.y + (sp0.h - 22) / 2, text);
+        } else {
+            const std::string line = readingCtx.bookTitle.empty()
+                                         ? std::string(infoBuf)
+                                         : (truncateSmall(readingCtx.bookTitle, width - 2 * padX - 150, text) +
+                                            "  ·  " + infoBuf);
+            drawCenteredSmallIn(line, padX, width - 2 * padX, panelH - 54, text);
+        }
+    }
 
     epd_fill_rect({width / 2 - 28, panelH - 14, 56, 4}, 0x90, paper);
 
@@ -230,11 +432,11 @@ void drawOverlay(uint8_t *paper, int width, int height, Overlay overlay,
     }
 }
 
-bool inPowerTile(int x, int y, int width, int height) {
-    return controlTileRect(2, width, height).contains(x, y);
+bool inPowerTile(int x, int y, int width, int height, bool readingActive) {
+    return controlTileRect(2, width, height, readingActive).contains(x, y);
 }
 
-Hit hitTest(int x, int y, int width, int height, Overlay overlay) {
+Hit hitTest(int x, int y, int width, int height, Overlay overlay, bool readingActive) {
     if (overlay == Overlay::none) return Hit::none;
 
     if (overlay == Overlay::powerDrawer) {
@@ -251,10 +453,21 @@ Hit hitTest(int x, int y, int width, int height, Overlay overlay) {
         return Hit::none;
     }
 
-    if (y >= controlHeight(height)) return Hit::dismiss;
-    if (controlTileRect(0, width, height).contains(x, y)) return Hit::toggleWifi;
-    if (controlTileRect(1, width, height).contains(x, y)) return Hit::toggleRotLock;
-    if (controlTileRect(2, width, height).contains(x, y)) return Hit::powerButton;
+    if (y >= controlHeight(height, readingActive)) return Hit::dismiss;
+    if (controlTileRect(0, width, height, readingActive).contains(x, y)) return Hit::toggleWifi;
+    if (controlTileRect(1, width, height, readingActive).contains(x, y)) return Hit::toggleRotLock;
+    if (controlTileRect(2, width, height, readingActive).contains(x, y)) return Hit::powerButton;
+
+    if (readingActive) {
+        if (fontSizeRect(0, width, height).contains(x, y)) return Hit::fontSize0;
+        if (fontSizeRect(1, width, height).contains(x, y)) return Hit::fontSize1;
+        if (fontSizeRect(2, width, height).contains(x, y)) return Hit::fontSize2;
+        if (fontSizeRect(3, width, height).contains(x, y)) return Hit::fontSize3;
+        if (spacingRect(0, width, height).contains(x, y)) return Hit::spacing0;
+        if (spacingRect(1, width, height).contains(x, y)) return Hit::spacing1;
+        if (spacingRect(2, width, height).contains(x, y)) return Hit::spacing2;
+        if (headerToggleRect(width, height).contains(x, y)) return Hit::toggleHeader;
+    }
     return Hit::none;
 }
-}
+} // namespace panel

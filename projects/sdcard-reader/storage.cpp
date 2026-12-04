@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "font.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,6 @@ namespace storage {
 namespace {
 constexpr char tag[] = "storage";
 constexpr int64_t minValidEpoch = 1704067200LL; // 2024-01-01 00:00:00 UTC
-constexpr size_t glyphStride = 363;
 constexpr size_t maxFontBytes = 6 * 1024 * 1024;
 constexpr char seqFile[] = "/sd/systems/data/_seq.dat";
 
@@ -136,7 +136,8 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
     return ok;
 }
 
-uint8_t *loadCustomFont() {
+uint8_t *loadCustomFont(size_t *outSize) {
+    if (outSize) *outSize = 0;
     DIR *dir = opendir(fontsDir);
     if (!dir) return nullptr;
 
@@ -156,23 +157,10 @@ uint8_t *loadCustomFont() {
         struct stat st{};
         if (stat(fullPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
         const size_t size = static_cast<size_t>(st.st_size);
-        if (size < 4 + glyphStride || size > maxFontBytes) continue;
+        if (size < 16 || size > maxFontBytes) continue;
 
         FILE *f = std::fopen(fullPath.c_str(), "rb");
         if (!f) continue;
-        uint8_t hdr[4]{};
-        const bool hdrOk = std::fread(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
-        const uint32_t count = static_cast<uint32_t>(hdr[0]) |
-                               (static_cast<uint32_t>(hdr[1]) << 8) |
-                               (static_cast<uint32_t>(hdr[2]) << 16) |
-                               (static_cast<uint32_t>(hdr[3]) << 24);
-        if (!hdrOk || count == 0 || count > 32768 ||
-            4 + static_cast<size_t>(count) * glyphStride != size ||
-            std::fseek(f, 0, SEEK_SET) != 0) {
-            std::fclose(f);
-            ESP_LOGW(tag, "Skipping invalid font pack %s", fullPath.c_str());
-            continue;
-        }
         auto *buf = static_cast<uint8_t *>(
             heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (!buf) {
@@ -180,14 +168,16 @@ uint8_t *loadCustomFont() {
             ESP_LOGW(tag, "Out of PSRAM while loading font %s", fullPath.c_str());
             return nullptr;
         }
-        const bool ok = std::fread(buf, 1, size, f) == size;
+        const bool readOk = std::fread(buf, 1, size, f) == size;
         std::fclose(f);
-        if (!ok) {
+        if (!readOk || !font::validateBuffer(buf, size)) {
             heap_caps_free(buf);
+            ESP_LOGW(tag, "Skipping invalid font pack %s", fullPath.c_str());
             continue;
         }
-        ESP_LOGI(tag, "Loaded custom font %s (%lu glyphs)", fullPath.c_str(),
-                 static_cast<unsigned long>(count));
+        if (outSize) *outSize = size;
+        ESP_LOGI(tag, "Loaded custom font %s (%lu bytes)", fullPath.c_str(),
+                 static_cast<unsigned long>(size));
         return buf;
     }
     return nullptr;
