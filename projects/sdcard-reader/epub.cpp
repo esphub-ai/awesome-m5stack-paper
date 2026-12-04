@@ -881,7 +881,137 @@ void Book::finalizeToc() {
     }
 }
 
-bool Book::open(const std::string &filePath) {
+struct TocCacheHeader {
+    char magic[4];
+    uint16_t version;
+    uint16_t reserved;
+    int64_t size;
+    int64_t mtime;
+    uint64_t totalSpineBytes;
+    uint32_t spineCount;
+    uint32_t tocCount;
+};
+
+bool writeCachedStr(FILE *f, const std::string &s) {
+    const uint16_t len = static_cast<uint16_t>(std::min<size_t>(s.size(), 1024));
+    if (std::fwrite(&len, sizeof(len), 1, f) != 1) return false;
+    return len == 0 || std::fwrite(s.data(), 1, len, f) == len;
+}
+
+bool readCachedStr(FILE *f, std::string &s) {
+    uint16_t len = 0;
+    if (std::fread(&len, sizeof(len), 1, f) != 1 || len > 1024) return false;
+    s.resize(len);
+    return len == 0 || std::fread(&s[0], 1, len, f) == len;
+}
+
+bool hasValidTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime) {
+    FILE *f = std::fopen(cachePath.c_str(), "rb");
+    if (!f) return false;
+    TocCacheHeader hdr{};
+    const bool ok = std::fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+                    std::memcmp(hdr.magic, "ETOC", 4) == 0 &&
+                    hdr.version == 1 &&
+                    hdr.size == fileSize && hdr.mtime == fileMtime &&
+                    hdr.spineCount > 0 && hdr.spineCount <= 4096 && hdr.tocCount <= 4096;
+    std::fclose(f);
+    return ok;
+}
+
+bool Book::saveTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime) const {
+    if (cachePath.empty() || spine_.empty()) return false;
+    FILE *f = std::fopen(cachePath.c_str(), "wb");
+    if (!f) return false;
+
+    TocCacheHeader hdr{};
+    std::memcpy(hdr.magic, "ETOC", 4);
+    hdr.version = 1;
+    hdr.reserved = 0;
+    hdr.size = fileSize;
+    hdr.mtime = fileMtime;
+    hdr.totalSpineBytes = totalSpineBytes_;
+    hdr.spineCount = static_cast<uint32_t>(std::min<size_t>(spine_.size(), 4096));
+    hdr.tocCount = static_cast<uint32_t>(std::min<size_t>(toc_.size(), 4096));
+
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+              writeCachedStr(f, title_) &&
+              writeCachedStr(f, author_) &&
+              writeCachedStr(f, coverPath_);
+    for (uint32_t i = 0; ok && i < hdr.spineCount; ++i) {
+        const auto &si = spine_[i];
+        ok = writeCachedStr(f, si.path) &&
+             std::fwrite(&si.uncompSize, sizeof(si.uncompSize), 1, f) == 1 &&
+             std::fwrite(&si.cumulativeOffset, sizeof(si.cumulativeOffset), 1, f) == 1;
+    }
+    for (uint32_t i = 0; ok && i < hdr.tocCount; ++i) {
+        const auto &ti = toc_[i];
+        ok = writeCachedStr(f, ti.title) &&
+             std::fwrite(&ti.spineIndex, sizeof(ti.spineIndex), 1, f) == 1;
+    }
+    if (std::ferror(f)) ok = false;
+    std::fclose(f);
+    if (!ok) std::remove(cachePath.c_str());
+    return ok;
+}
+
+bool Book::loadTocCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime) {
+    if (cachePath.empty()) return false;
+    FILE *f = std::fopen(cachePath.c_str(), "rb");
+    if (!f) return false;
+
+    TocCacheHeader hdr{};
+    if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+        std::memcmp(hdr.magic, "ETOC", 4) != 0 ||
+        hdr.version != 1 ||
+        hdr.size != fileSize || hdr.mtime != fileMtime ||
+        hdr.spineCount == 0 || hdr.spineCount > 4096 || hdr.tocCount > 4096) {
+        std::fclose(f);
+        return false;
+    }
+
+    std::string title, author, cover;
+    if (!readCachedStr(f, title) || !readCachedStr(f, author) || !readCachedStr(f, cover)) {
+        std::fclose(f);
+        return false;
+    }
+
+    std::vector<SpineItem> spine;
+    spine.reserve(hdr.spineCount);
+    for (uint32_t i = 0; i < hdr.spineCount; ++i) {
+        SpineItem si{};
+        if (!readCachedStr(f, si.path) ||
+            std::fread(&si.uncompSize, sizeof(si.uncompSize), 1, f) != 1 ||
+            std::fread(&si.cumulativeOffset, sizeof(si.cumulativeOffset), 1, f) != 1) {
+            std::fclose(f);
+            return false;
+        }
+        spine.push_back(std::move(si));
+    }
+
+    std::vector<TocItem> toc;
+    toc.reserve(hdr.tocCount);
+    for (uint32_t i = 0; i < hdr.tocCount; ++i) {
+        TocItem ti{};
+        if (!readCachedStr(f, ti.title) ||
+            std::fread(&ti.spineIndex, sizeof(ti.spineIndex), 1, f) != 1 ||
+            ti.spineIndex >= hdr.spineCount) {
+            std::fclose(f);
+            return false;
+        }
+        toc.push_back(std::move(ti));
+    }
+
+    std::fclose(f);
+    title_ = std::move(title);
+    author_ = std::move(author);
+    coverPath_ = std::move(cover);
+    spine_ = std::move(spine);
+    toc_ = std::move(toc);
+    totalSpineBytes_ = hdr.totalSpineBytes;
+    return true;
+}
+
+bool Book::open(const std::string &filePath, const std::string &tocCachePath) {
     close();
     struct stat st{};
     if (stat(filePath.c_str(), &st) != 0) return false;
@@ -903,6 +1033,10 @@ bool Book::open(const std::string &filePath) {
         }
     }
 
+    if (!tocCachePath.empty() && loadTocCache(tocCachePath, st.st_size, st.st_mtime)) {
+        return true;
+    }
+
     std::string opfPath;
     if (!parseContainer(opfPath)) {
         close();
@@ -918,6 +1052,9 @@ bool Book::open(const std::string &filePath) {
     if (!navPath.empty()) parseNavToc(navPath);
     if (toc_.empty() && !ncxPath.empty()) parseNcxToc(ncxPath);
     finalizeToc();
+    if (!tocCachePath.empty()) {
+        saveTocCache(tocCachePath, st.st_size, st.st_mtime);
+    }
     return true;
 }
 

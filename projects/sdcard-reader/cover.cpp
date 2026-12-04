@@ -34,8 +34,14 @@ struct MemEntry {
     uint8_t *ownedPixels = nullptr;
 };
 
-MemEntry memCache[kMaxMemEntries];
+std::vector<MemEntry> memCache;
 uint32_t memUseClock = 0;
+
+void ensureMemCache() {
+    if (memCache.size() < kMaxMemEntries) {
+        memCache.resize(kMaxMemEntries);
+    }
+}
 
 void resetEntry(MemEntry &e) {
     if (e.ownedPixels) {
@@ -307,11 +313,56 @@ void clearCache() {
     for (auto &e : memCache) {
         resetEntry(e);
     }
+    std::vector<MemEntry>().swap(memCache);
     memUseClock = 0;
+}
+
+bool hasValidDiskCache(const std::string &epubPath, int64_t fileSize, int64_t fileMtime) {
+    const std::string cachePath = storage::cacheBasePath(epubPath) + ".cov";
+    FILE *f = std::fopen(cachePath.c_str(), "rb");
+    if (!f) return false;
+    CacheHeader hdr{};
+    const bool ok = std::fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr) &&
+                    std::memcmp(hdr.magic, "COVR", 4) == 0 &&
+                    hdr.size == fileSize && hdr.mtime == fileMtime &&
+                    hdr.width <= 256 && hdr.height <= 320 && hdr.titleLen <= 512;
+    std::fclose(f);
+    return ok;
+}
+
+bool buildDiskCacheFromBook(const std::string &epubPath, int64_t fileSize, int64_t fileMtime,
+                            const epub::Book &book) {
+    Thumbnail thumb{};
+    thumb.title = book.title();
+    uint8_t *ownedPixels = nullptr;
+
+    std::vector<uint8_t> coverRaw;
+    if (book.readCover(coverRaw, kMaxCoverBytes) && !coverRaw.empty()) {
+        if (!decodeToThumb(coverRaw, thumb, ownedPixels)) {
+            ESP_LOGW(tag, "Unable to decode cover for %s", epubPath.c_str());
+            if (ownedPixels) {
+                heap_caps_free(ownedPixels);
+                ownedPixels = nullptr;
+            }
+            thumb.width = 0;
+            thumb.height = 0;
+            thumb.pixels4bpp = nullptr;
+            thumb.pixelBytes = 0;
+        }
+    }
+    std::vector<uint8_t>().swap(coverRaw);
+
+    const std::string cachePath = storage::cacheBasePath(epubPath) + ".cov";
+    writeCache(cachePath, fileSize, fileMtime, thumb);
+    if (ownedPixels) {
+        heap_caps_free(ownedPixels);
+    }
+    return true;
 }
 
 const Thumbnail *loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize,
                                       int64_t fileMtime) {
+    ensureMemCache();
     for (auto &e : memCache) {
         if (e.used && e.path == epubPath && e.size == fileSize && e.mtime == fileMtime) {
             e.lastUse = ++memUseClock;

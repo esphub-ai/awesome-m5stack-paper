@@ -5,6 +5,10 @@
 #include <string>
 #include "epdiy.h"
 
+namespace epub {
+class Book;
+}
+
 namespace cover {
 
 struct Thumbnail {
@@ -18,6 +22,13 @@ struct Thumbnail {
                pixelBytes >= (static_cast<size_t>(width) * height + 1) / 2;
     }
 };
+
+// Fast header-only check whether /sd/systems/data/<hash>.cov already matches (fileSize, fileMtime).
+bool hasValidDiskCache(const std::string &epubPath, int64_t fileSize, int64_t fileMtime);
+
+// Decode cover & title from an already-open EPUB book and write /sd/systems/data/<hash>.cov.
+bool buildDiskCacheFromBook(const std::string &epubPath, int64_t fileSize, int64_t fileMtime,
+                            const epub::Book &book);
 
 // Return a cached EPUB cover & title (from PSRAM cache, /sd/systems/data/<hash>.cov,
 // or freshly extracted, decoded, and cached on first encounter). Returns nullptr if
