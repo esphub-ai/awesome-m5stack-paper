@@ -327,6 +327,15 @@ void testEpub(const std::string &tmpDir) {
     assert(epub::hasValidTocCache(tocCachePath, epubSt.st_size, epubSt.st_mtime));
     book.close();
 
+    // Negative TOC cache marker must satisfy hasValidTocCache (skipping boot rescan)
+    // while still refusing to load a zero-spine book from cache.
+    const std::string negTocPath = tmpDir + "/neg.toc";
+    assert(epub::writeNegativeTocCache(negTocPath, epubSt.st_size, epubSt.st_mtime));
+    assert(epub::hasValidTocCache(negTocPath, epubSt.st_size, epubSt.st_mtime));
+    assert(book.open(epubPath, negTocPath));
+    assert(book.spine().size() == 2);
+    book.close();
+
     // Corrupt deflate stream must fail cleanly without crash/leak/UB.
     const std::vector<uint8_t> badZip = makeZip({
         {"META-INF/container.xml", containerXml, 0, 0},

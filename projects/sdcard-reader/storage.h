@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace storage {
@@ -22,6 +23,16 @@ struct BookRecord {
     bool found = false;
 };
 
+struct RecentInfo {
+    int64_t lastRead = 0;
+    uint64_t readSeq = 0;
+};
+
+struct CatalogStamp {
+    int64_t size = 0;
+    int64_t modified = 0;
+};
+
 // Create /sd/books and /sd/systems/{fonts,screensavers,data} if they do not exist.
 void ensureDirectories();
 
@@ -30,6 +41,16 @@ BookRecord loadRecord(const std::string &bookPath);
 
 // Save a book's reading record (updating lastRead and monotonic readSeq) under /sd/systems/data/.
 bool saveRecord(const std::string &bookPath, BookRecord &record);
+
+// Single-file index of recent reading timestamps/sequences (avoids N per-book fopen calls on scan).
+bool hasRecentIndex();
+std::unordered_map<std::string, RecentInfo> loadRecentIndex();
+bool saveRecentIndex(const std::unordered_map<std::string, RecentInfo> &index);
+
+// Single-file per-directory index of EPUBs whose .cov and .toc caches are verified on SD.
+std::unordered_map<std::string, CatalogStamp> loadCatalogCache(const std::string &dirPath);
+bool saveCatalogCache(const std::string &dirPath,
+                      const std::unordered_map<std::string, CatalogStamp> &entries);
 
 // Return deterministic cache path base under /sd/systems/data/<hash16> (without extension).
 std::string cacheBasePath(const std::string &bookPath);

@@ -596,6 +596,7 @@ void sortShelfEntries() {
 }
 
 void mapTouch(int &x, int &y);
+bool touchSampled();
 
 bool inSkipButton(int x, int y) {
     const int top = height - 128;
@@ -640,7 +641,11 @@ void drawCacheLoadingScreen(size_t done, size_t total, const std::string &curren
 }
 
 bool warmMissingBookCaches() {
+    const auto catalog = storage::loadCatalogCache(directory);
+    std::unordered_map<std::string, storage::CatalogStamp> nextCatalog;
     std::vector<size_t> missing;
+    bool catalogChanged = false;
+
     for (size_t i = 0; i < files.size(); ++i) {
         if ((i % 16) == 0) {
             esp_task_wdt_reset();
@@ -648,14 +653,27 @@ bool warmMissingBookCaches() {
         }
         const auto &e = files[i];
         if (!e.isEpub) continue;
+        const auto it = catalog.find(e.name);
+        if (it != catalog.end() && it->second.size == e.size && it->second.modified == e.modified) {
+            nextCatalog[e.name] = it->second;
+            continue;
+        }
+        catalogChanged = true;
         const std::string full = directory + "/" + e.name;
         const std::string tocPath = storage::cacheBasePath(full) + ".toc";
-        if (!cover::hasValidDiskCache(full, e.size, e.modified) ||
-            !epub::hasValidTocCache(tocPath, e.size, e.modified)) {
+        if (cover::hasValidDiskCache(full, e.size, e.modified) &&
+            epub::hasValidTocCache(tocPath, e.size, e.modified)) {
+            nextCatalog[e.name] = {e.size, e.modified};
+        } else {
             missing.push_back(i);
         }
     }
-    if (missing.empty()) return false;
+    if (missing.empty()) {
+        if (catalogChanged || nextCatalog.size() != catalog.size()) {
+            storage::saveCatalogCache(directory, nextCatalog);
+        }
+        return false;
+    }
 
     ESP_LOGI("reader", "Building SD cover/TOC cache for %u/%u books (dram=%lu psram=%lu)",
              static_cast<unsigned>(missing.size()), static_cast<unsigned>(files.size()),
@@ -663,7 +681,7 @@ bool warmMissingBookCaches() {
              static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
 
     drawCacheLoadingScreen(0, missing.size(), files[missing[0]].name);
-    refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered);
+    refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered, false);
     TickType_t lastUiTick = xTaskGetTickCount();
 
     size_t built = 0;
@@ -673,6 +691,10 @@ bool warmMissingBookCaches() {
         if (skipButtonTapped()) {
             ESP_LOGI("reader", "Cache build skipped at %u/%u",
                      static_cast<unsigned>(k), static_cast<unsigned>(missing.size()));
+            for (int w = 0; w < 25 && touchSampled(); ++w) {
+                esp_task_wdt_reset();
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
             break;
         }
         const auto &e = files[missing[k]];
@@ -686,19 +708,25 @@ bool warmMissingBookCaches() {
                 cover::buildDiskCacheFromBook(full, e.size, e.modified, b);
             }
             b.close();
+        } else {
+            // Persist negative cache markers so unreadable EPUBs never re-trigger boot loading.
+            epub::writeNegativeTocCache(tocPath, e.size, e.modified);
+            cover::writeNegativeDiskCache(full, e.size, e.modified);
         }
+        nextCatalog[e.name] = {e.size, e.modified};
         ++built;
 
         const TickType_t now = xTaskGetTickCount();
-        if (built == missing.size() || (built % 3) == 0 ||
-            now - lastUiTick >= pdMS_TO_TICKS(1500)) {
+        if (built == missing.size() || (built % 10) == 0 ||
+            now - lastUiTick >= pdMS_TO_TICKS(2000)) {
             const std::string &nextName =
                 (k + 1 < missing.size()) ? files[missing[k + 1]].name : e.name;
             drawCacheLoadingScreen(built, missing.size(), nextName);
-            refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered);
+            refreshScreen(papers3::Update::normal, papers3::BandTiming::staggered, false);
             lastUiTick = xTaskGetTickCount();
         }
     }
+    storage::saveCatalogCache(directory, nextCatalog);
     ESP_LOGI("reader", "SD cache build done %u/%u (dram=%lu psram=%lu)",
              static_cast<unsigned>(built), static_cast<unsigned>(missing.size()),
              static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
@@ -716,6 +744,23 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         errorPage(Issue::card, update);
         return;
     }
+    const bool hadRecentIdx = storage::hasRecentIndex();
+    auto recent = hadRecentIdx
+                      ? storage::loadRecentIndex()
+                      : std::unordered_map<std::string, storage::RecentInfo>{};
+    auto lookupRecent = [&](const std::string &fullPath) -> storage::RecentInfo {
+        if (hadRecentIdx) {
+            const auto it = recent.find(fullPath);
+            return it != recent.end() ? it->second : storage::RecentInfo{};
+        }
+        const storage::BookRecord rec = storage::loadRecord(fullPath);
+        if (rec.found) {
+            const storage::RecentInfo info{rec.lastRead, rec.readSeq};
+            recent[fullPath] = info;
+            return info;
+        }
+        return {};
+    };
     size_t scanned = 0;
     while (auto entry = readdir(dir)) {
         if ((++scanned % 8) == 0) {
@@ -738,7 +783,7 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
             // macOS / Apple Books exports .epub as an unpacked directory bundle.
             if (hasExtension(name, ".epub") && epub::isEpubPackageDir(full)) {
                 if (!haveStat) stat(full.c_str(), &st);
-                const storage::BookRecord rec = storage::loadRecord(full);
+                const storage::RecentInfo rec = lookupRecent(full);
                 files.push_back({std::move(name), false, true, st.st_size, st.st_mtime,
                                  rec.lastRead, rec.readSeq});
             } else {
@@ -747,12 +792,15 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         } else if (hasExtension(name, ".txt") || hasExtension(name, ".epub")) {
             const bool isEpub = hasExtension(name, ".epub");
             if (!haveStat) stat(full.c_str(), &st);
-            const storage::BookRecord rec = storage::loadRecord(full);
+            const storage::RecentInfo rec = lookupRecent(full);
             files.push_back({std::move(name), false, isEpub, st.st_size, st.st_mtime,
                              rec.lastRead, rec.readSeq});
         }
     }
     closedir(dir);
+    if (!hadRecentIdx) {
+        storage::saveRecentIndex(recent);
+    }
     sortShelfEntries();
     if (files.empty()) {
         errorPage(Issue::empty, update);
