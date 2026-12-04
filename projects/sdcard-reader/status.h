@@ -26,6 +26,9 @@ bool wifiEnabled();
 // Check whether USB power is present (GPIO5 USB_DET).
 bool usbConnected();
 
+// Flush any pending SNTP->BM8563 RTC write on the UI/I2C1 task.
+void syncRtcIfPending();
+
 // Sample current time, Wi-Fi state, and battery/charging status.
 Snapshot read();
 }
