@@ -2,6 +2,7 @@
 
 #include <M5Unified.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,20 +31,14 @@ m5::RTC_Class rtc;
 bool rtcReady;
 bool wifiOn;
 bool sntpStarted;
+std::atomic<bool> rtcSyncPending{false};
 adc_oneshot_unit_handle_t adcUnit;
 adc_cali_handle_t adcCali;
 
 void onTimeSync(struct timeval *) {
-    time_t now = 0;
-    time(&now);
-    struct tm local{};
-    if (!localtime_r(&now, &local) || local.tm_year + 1900 < 2024) return;
-    if (rtcReady) {
-        rtc.setDateTime(&local);
-        ESP_LOGI(tag, "Synced time %04d-%02d-%02d %02d:%02d to BM8563",
-                 local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-                 local.tm_hour, local.tm_min);
-    }
+    // Runs on lwIP tcpip_thread: never touch I2C_NUM_1 here (shared with GT911/BMI270).
+    // Defer the BM8563 write to app_main via syncRtcIfPending().
+    rtcSyncPending.store(true, std::memory_order_release);
 }
 
 void startSntp() {
@@ -193,6 +188,18 @@ bool wifiEnabled() {
 
 bool usbConnected() {
     return gpio_get_level(usbDetectPin) == 1;
+}
+
+void syncRtcIfPending() {
+    if (!rtcReady || !rtcSyncPending.exchange(false, std::memory_order_acq_rel)) return;
+    time_t now = 0;
+    time(&now);
+    struct tm local{};
+    if (!localtime_r(&now, &local) || local.tm_year + 1900 < 2024) return;
+    rtc.setDateTime(&local);
+    ESP_LOGI(tag, "Synced time %04d-%02d-%02d %02d:%02d to BM8563",
+             local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+             local.tm_hour, local.tm_min);
 }
 
 Snapshot read() {

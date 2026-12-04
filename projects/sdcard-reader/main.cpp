@@ -593,7 +593,9 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         errorPage(Issue::card, update);
         return;
     }
+    size_t scanned = 0;
     while (auto entry = readdir(dir)) {
+        if ((++scanned % 16) == 0) vTaskDelay(1);
         std::string name(entry->d_name);
         if (name.empty() || name[0] == '.') continue;
         const std::string full = directory + "/" + name;
@@ -625,17 +627,19 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
         }
     }
     closedir(dir);
-    // Sort recently read books first (newest last_read, then readSeq), then folders, then unread books.
+    // Strict weak ordering: recently read books first (readSeq desc, then lastRead desc),
+    // then folders, then unread books alphabetically.
     std::sort(files.begin(), files.end(), [](const ShelfEntry &a, const ShelfEntry &b) {
-        const bool aRead = !a.isDir && (a.lastRead > 0 || a.readSeq > 0);
-        const bool bRead = !b.isDir && (b.lastRead > 0 || b.readSeq > 0);
-        if (aRead != bRead) return aRead;
-        if (aRead && bRead) {
-            if (a.lastRead > 0 && b.lastRead > 0 && a.lastRead != b.lastRead)
-                return a.lastRead > b.lastRead;
+        const auto tier = [](const ShelfEntry &e) -> int {
+            if (!e.isDir && (e.readSeq > 0 || e.lastRead > 0)) return 0;
+            return e.isDir ? 1 : 2;
+        };
+        const int ta = tier(a), tb = tier(b);
+        if (ta != tb) return ta < tb;
+        if (ta == 0) {
             if (a.readSeq != b.readSeq) return a.readSeq > b.readSeq;
+            if (a.lastRead != b.lastRead) return a.lastRead > b.lastRead;
         }
-        if (a.isDir != b.isDir) return a.isDir;
         return a.name < b.name;
     });
     if (files.empty()) {
@@ -967,9 +971,11 @@ void openBook(const std::string &file,
 }
 
 void goShelf() {
+    ESP_LOGI("reader", "Leaving reading view to shelf");
     closeBook();
     overlay = panel::Overlay::none;
     scan(0, papers3::Update::clean);
+    ESP_LOGI("reader", "Returned to shelf (%u entries)", static_cast<unsigned>(files.size()));
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -1483,21 +1489,38 @@ extern "C" void app_main() {
     constexpr TickType_t sleepTimeout = pdMS_TO_TICKS(10u * 60u * 1000u);
     constexpr TickType_t powerOffTimeout = pdMS_TO_TICKS(60u * 60u * 1000u);
     constexpr TickType_t longPressTime = pdMS_TO_TICKS(700u);
+    constexpr TickType_t stuckTouchTimeout = pdMS_TO_TICKS(4000u);
     TickType_t lastContact = xTaskGetTickCount();
     TickType_t batteryIdleSince = lastContact;
     TickType_t pressStart = 0;
+    TickType_t pressedSince = 0;
     bool tracking = false;
     bool ignoreTouchRelease = false;
     int sx = 0, sy = 0, ex = 0, ey = 0, travel = 0;
     TickType_t lastPose = 0;
     TickType_t lastSdPoll = lastContact;
     for (;;) {
+        // Keep all I2C_NUM_1 access (GT911, BMI270, BM8563) strictly on app_main.
+        status::syncRtcIfPending();
         // The GT911 reports 540x960 portrait coordinates directly on PaperS3.
         lgfx::touch_point_t touch{};
-        const bool pressed = touchPanel.getTouchRaw(&touch, 1) > 0;
+        bool pressed = touchPanel.getTouchRaw(&touch, 1) > 0;
         int tx = touch.x, ty = touch.y;
         if (pressed) mapTouch(tx, ty);
         TickType_t now = xTaskGetTickCount();
+        if (pressed) {
+            if (!pressedSince) pressedSince = now;
+            if (now - pressedSince >= stuckTouchTimeout) {
+                ESP_LOGW("reader", "Touch stuck for >4s, reinitializing GT911");
+                touchPanel.init();
+                tracking = false;
+                ignoreTouchRelease = false;
+                pressedSince = 0;
+                pressed = false;
+            }
+        } else {
+            pressedSince = 0;
+        }
 
         if (sleeping) {
             if (status::usbConnected()) batteryIdleSince = now;
