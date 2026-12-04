@@ -4,9 +4,12 @@
 
 #include <M5GFX.h>
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 namespace cover {
@@ -18,6 +21,47 @@ constexpr uint16_t kThumbH = 166;
 constexpr int kMaxSrcW = 1200;
 constexpr int kMaxSrcH = 1800;
 constexpr size_t kMaxCoverBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxMemEntries = 48;
+
+struct MemEntry {
+    bool used = false;
+    bool valid = false;
+    std::string path;
+    int64_t size = 0;
+    int64_t mtime = 0;
+    uint32_t lastUse = 0;
+    Thumbnail thumb{};
+    uint8_t *ownedPixels = nullptr;
+};
+
+MemEntry memCache[kMaxMemEntries];
+uint32_t memUseClock = 0;
+
+void resetEntry(MemEntry &e) {
+    if (e.ownedPixels) {
+        heap_caps_free(e.ownedPixels);
+        e.ownedPixels = nullptr;
+    }
+    std::string().swap(e.path);
+    std::string().swap(e.thumb.title);
+    e.thumb = Thumbnail{};
+    e.used = false;
+    e.valid = false;
+    e.size = 0;
+    e.mtime = 0;
+    e.lastUse = 0;
+}
+
+uint8_t *allocPsram(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    auto *p = static_cast<uint8_t *>(
+        heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!p) {
+        ESP_LOGW(tag, "Out of PSRAM allocating %lu-byte cover thumbnail",
+                 static_cast<unsigned long>(bytes));
+    }
+    return p;
+}
 
 enum class ImgFmt { png, jpg, bmp };
 
@@ -90,7 +134,7 @@ bool probeJpg(const uint8_t *data, size_t size, int &w, int &h) {
     return false;
 }
 
-bool decodeToThumb(const std::vector<uint8_t> &raw, Thumbnail &out) {
+bool decodeToThumb(const std::vector<uint8_t> &raw, Thumbnail &out, uint8_t *&ownedPixels) {
     if (raw.size() < 24 || raw.size() > kMaxCoverBytes) return false;
 
     ImgFmt fmt;
@@ -132,10 +176,14 @@ bool decodeToThumb(const std::vector<uint8_t> &raw, Thumbnail &out) {
     cropW = std::max(1, cropW);
     cropH = std::max(1, cropH);
 
-    out.width = kThumbW;
-    out.height = kThumbH;
     const size_t packedBytes = (static_cast<size_t>(kThumbW) * kThumbH + 1) / 2;
-    out.pixels4bpp.assign(packedBytes, 0xff);
+    uint8_t *dst = allocPsram(packedBytes);
+    if (!dst) {
+        sprite.deleteSprite();
+        sprite.releasePngMemory();
+        return false;
+    }
+    std::memset(dst, 0xff, packedBytes);
 
     for (int dy = 0; dy < kThumbH; ++dy) {
         const int sy0 = cropY + (dy * cropH) / kThumbH;
@@ -155,15 +203,20 @@ bool decodeToThumb(const std::vector<uint8_t> &raw, Thumbnail &out) {
             const uint8_t gray4 = static_cast<uint8_t>((cnt ? (sum / cnt) : 255u) >> 4);
             const size_t idx = static_cast<size_t>(dy) * kThumbW + dx;
             if ((idx & 1u) == 0) {
-                out.pixels4bpp[idx >> 1] = static_cast<uint8_t>((gray4 << 4) | (out.pixels4bpp[idx >> 1] & 0x0f));
+                dst[idx >> 1] = static_cast<uint8_t>((gray4 << 4) | (dst[idx >> 1] & 0x0f));
             } else {
-                out.pixels4bpp[idx >> 1] = static_cast<uint8_t>((out.pixels4bpp[idx >> 1] & 0xf0) | (gray4 & 0x0f));
+                dst[idx >> 1] = static_cast<uint8_t>((dst[idx >> 1] & 0xf0) | (gray4 & 0x0f));
             }
         }
     }
 
     sprite.deleteSprite();
     sprite.releasePngMemory();
+    ownedPixels = dst;
+    out.width = kThumbW;
+    out.height = kThumbH;
+    out.pixels4bpp = dst;
+    out.pixelBytes = packedBytes;
     return true;
 }
 
@@ -177,7 +230,8 @@ struct CacheHeader {
     uint16_t reserved;
 };
 
-bool readCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime, Thumbnail &out) {
+bool readCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime,
+               Thumbnail &out, uint8_t *&ownedPixels) {
     FILE *f = std::fopen(cachePath.c_str(), "rb");
     if (!f) return false;
 
@@ -195,14 +249,27 @@ bool readCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime
     out.title.resize(hdr.titleLen);
     if (hdr.titleLen > 0 && std::fread(&out.title[0], 1, hdr.titleLen, f) != hdr.titleLen) {
         std::fclose(f);
+        out = Thumbnail{};
         return false;
     }
 
     const size_t packedBytes = (static_cast<size_t>(hdr.width) * hdr.height + 1) / 2;
-    out.pixels4bpp.resize(packedBytes);
-    if (packedBytes > 0 && std::fread(out.pixels4bpp.data(), 1, packedBytes, f) != packedBytes) {
-        std::fclose(f);
-        return false;
+    if (packedBytes > 0) {
+        uint8_t *buf = allocPsram(packedBytes);
+        if (!buf) {
+            std::fclose(f);
+            out = Thumbnail{};
+            return false;
+        }
+        if (std::fread(buf, 1, packedBytes, f) != packedBytes) {
+            heap_caps_free(buf);
+            std::fclose(f);
+            out = Thumbnail{};
+            return false;
+        }
+        ownedPixels = buf;
+        out.pixels4bpp = buf;
+        out.pixelBytes = packedBytes;
     }
 
     std::fclose(f);
@@ -212,7 +279,10 @@ bool readCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime
 void writeCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtime,
                 const Thumbnail &thumb) {
     FILE *f = std::fopen(cachePath.c_str(), "wb");
-    if (!f) return;
+    if (!f) {
+        ESP_LOGW(tag, "Unable to write cover cache %s (errno=%d)", cachePath.c_str(), errno);
+        return;
+    }
 
     CacheHeader hdr{};
     std::memcpy(hdr.magic, "COVR", 4);
@@ -225,39 +295,78 @@ void writeCache(const std::string &cachePath, int64_t fileSize, int64_t fileMtim
 
     std::fwrite(&hdr, 1, sizeof(hdr), f);
     if (hdr.titleLen > 0) std::fwrite(thumb.title.data(), 1, hdr.titleLen, f);
-    if (!thumb.pixels4bpp.empty()) {
-        std::fwrite(thumb.pixels4bpp.data(), 1, thumb.pixels4bpp.size(), f);
+    if (thumb.pixels4bpp && thumb.pixelBytes > 0) {
+        std::fwrite(thumb.pixels4bpp, 1, thumb.pixelBytes, f);
     }
     std::fclose(f);
 }
 
 } // namespace
 
-bool loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize, int64_t fileMtime,
-                          Thumbnail &out) {
-    out = Thumbnail{};
-    const std::string cachePath = storage::cacheBasePath(epubPath) + ".cov";
-    if (readCache(cachePath, fileSize, fileMtime, out)) {
-        return true;
+void clearCache() {
+    for (auto &e : memCache) {
+        resetEntry(e);
     }
+    memUseClock = 0;
+}
 
-    std::vector<uint8_t> coverRaw;
-    if (!epub::extractMetadataAndCover(epubPath, out.title, coverRaw, kMaxCoverBytes)) {
-        return false;
-    }
-
-    if (!coverRaw.empty()) {
-        if (!decodeToThumb(coverRaw, out)) {
-            ESP_LOGW(tag, "Unable to decode cover for %s", epubPath.c_str());
-            out.width = 0;
-            out.height = 0;
-            out.pixels4bpp.clear();
+const Thumbnail *loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize,
+                                      int64_t fileMtime) {
+    for (auto &e : memCache) {
+        if (e.used && e.path == epubPath && e.size == fileSize && e.mtime == fileMtime) {
+            e.lastUse = ++memUseClock;
+            return e.valid ? &e.thumb : nullptr;
         }
     }
 
-    // Write both positive and negative cache so repeated shelf loads stay instantaneous.
-    writeCache(cachePath, fileSize, fileMtime, out);
-    return true;
+    MemEntry *slot = nullptr;
+    for (auto &e : memCache) {
+        if (!e.used) {
+            slot = &e;
+            break;
+        }
+        if (!slot || e.lastUse < slot->lastUse) {
+            slot = &e;
+        }
+    }
+    resetEntry(*slot);
+    slot->used = true;
+    slot->path = epubPath;
+    slot->size = fileSize;
+    slot->mtime = fileMtime;
+    slot->lastUse = ++memUseClock;
+
+    const std::string cachePath = storage::cacheBasePath(epubPath) + ".cov";
+    if (readCache(cachePath, fileSize, fileMtime, slot->thumb, slot->ownedPixels)) {
+        slot->valid = true;
+        return &slot->thumb;
+    }
+
+    std::vector<uint8_t> coverRaw;
+    if (!epub::extractMetadataAndCover(epubPath, slot->thumb.title, coverRaw, kMaxCoverBytes)) {
+        slot->valid = false;
+        return nullptr;
+    }
+
+    if (!coverRaw.empty()) {
+        if (!decodeToThumb(coverRaw, slot->thumb, slot->ownedPixels)) {
+            ESP_LOGW(tag, "Unable to decode cover for %s", epubPath.c_str());
+            if (slot->ownedPixels) {
+                heap_caps_free(slot->ownedPixels);
+                slot->ownedPixels = nullptr;
+            }
+            slot->thumb.width = 0;
+            slot->thumb.height = 0;
+            slot->thumb.pixels4bpp = nullptr;
+            slot->thumb.pixelBytes = 0;
+        }
+    }
+    std::vector<uint8_t>().swap(coverRaw);
+
+    // Write both positive and negative SD cache so cold boots stay fast too.
+    writeCache(cachePath, fileSize, fileMtime, slot->thumb);
+    slot->valid = true;
+    return &slot->thumb;
 }
 
 void drawThumbnail(uint8_t *paper, int dstX, int dstY, int dstW, int dstH,

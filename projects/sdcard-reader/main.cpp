@@ -157,6 +157,7 @@ std::string activeFontShortLabel() {
 
 void unmountCard(bool freeCustomFont = true) {
     closeBook();
+    cover::clearCache();
     if (freeCustomFont) {
         freeCustomFontBuffer();
         availableFontFiles.clear();
@@ -468,13 +469,13 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
 
     bool drewRealCover = false;
     if (entry.isEpub) {
-        cover::Thumbnail thumb{};
-        if (cover::loadOrBuildEpubCover(directory + "/" + entry.name, entry.size, entry.modified, thumb)) {
-            if (!thumb.title.empty()) title = thumb.title;
-            if (thumb.hasImage()) {
+        if (const cover::Thumbnail *thumb =
+                cover::loadOrBuildEpubCover(directory + "/" + entry.name, entry.size, entry.modified)) {
+            if (!thumb->title.empty()) title = thumb->title;
+            if (thumb->hasImage()) {
                 epd_fill_rect({coverX + 4, coverY + 4, coverW, coverH}, 0xb0, paper);
                 epd_fill_rect({coverX, coverY, coverW, coverH}, 0xff, paper);
-                cover::drawThumbnail(paper, coverX + 1, coverY + 1, coverW - 2, coverH - 2, thumb);
+                cover::drawThumbnail(paper, coverX + 1, coverY + 1, coverW - 2, coverH - 2, *thumb);
                 epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
                 drewRealCover = true;
             }

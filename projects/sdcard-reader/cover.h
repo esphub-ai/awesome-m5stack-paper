@@ -1,8 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 #include "epdiy.h"
 
 namespace cover {
@@ -11,14 +11,23 @@ struct Thumbnail {
     uint16_t width = 0;
     uint16_t height = 0;
     std::string title;
-    std::vector<uint8_t> pixels4bpp; // packed 2 pixels/byte (high nibble = left pixel)
-    bool hasImage() const { return width > 0 && height > 0 && !pixels4bpp.empty(); }
+    const uint8_t *pixels4bpp = nullptr; // packed 2 pixels/byte in PSRAM (high nibble = left pixel)
+    size_t pixelBytes = 0;
+    bool hasImage() const {
+        return width > 0 && height > 0 && pixels4bpp != nullptr &&
+               pixelBytes >= (static_cast<size_t>(width) * height + 1) / 2;
+    }
 };
 
-// Load a cached EPUB cover & title from /sd/systems/data/<hash>.cov, or extract, decode,
-// downsample, and cache it on first encounter. Returns true if metadata/cache is valid.
-bool loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize, int64_t fileMtime,
-                          Thumbnail &out);
+// Return a cached EPUB cover & title (from PSRAM cache, /sd/systems/data/<hash>.cov,
+// or freshly extracted, decoded, and cached on first encounter). Returns nullptr if
+// EPUB metadata cannot be opened. Pointer remains valid until clearCache() or the
+// next loadOrBuildEpubCover() call.
+const Thumbnail *loadOrBuildEpubCover(const std::string &epubPath, int64_t fileSize,
+                                      int64_t fileMtime);
+
+// Free all in-memory PSRAM cover thumbnails (call when unmounting the SD card).
+void clearCache();
 
 // Blit a 4bpp cover thumbnail into the target rectangle (x, y, w, h) on the EPD framebuffer.
 void drawThumbnail(uint8_t *paper, int dstX, int dstY, int dstW, int dstH,

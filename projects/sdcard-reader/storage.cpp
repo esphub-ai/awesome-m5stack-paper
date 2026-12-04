@@ -25,14 +25,31 @@ constexpr char seqFile[] = "/sd/systems/data/_seq.dat";
 uint64_t cachedSeq;
 bool seqLoaded;
 
-void ensureDir(const char *path) {
+bool ensureDir(const char *path) {
     struct stat st{};
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-        ESP_LOGW(tag, "Unable to create directory %s (errno=%d)", path, errno);
-    } else {
-        ESP_LOGI(tag, "Created directory %s", path);
+    if (stat(path, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) return true;
+        const std::string backup = std::string(path) + ".bak";
+        std::remove(backup.c_str());
+        if (std::rename(path, backup.c_str()) == 0) {
+            ESP_LOGW(tag, "%s was not a directory (mode=0x%x); renamed to %s",
+                     path, static_cast<unsigned>(st.st_mode), backup.c_str());
+        } else {
+            ESP_LOGW(tag, "%s is not a directory (mode=0x%x) and rename failed (errno=%d)",
+                     path, static_cast<unsigned>(st.st_mode), errno);
+            return false;
+        }
     }
+    if (mkdir(path, 0755) != 0) {
+        const int err = errno;
+        if (err == EEXIST && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            return true;
+        }
+        ESP_LOGW(tag, "Unable to create directory %s (errno=%d)", path, err);
+        return false;
+    }
+    ESP_LOGI(tag, "Created directory %s", path);
+    return true;
 }
 
 std::string recordPathFor(const std::string &bookPath) {
@@ -112,8 +129,9 @@ BookRecord loadRecord(const std::string &bookPath) {
 }
 
 bool saveRecord(const std::string &bookPath, BookRecord &record) {
-    ensureDir(systemsDir);
-    ensureDir(dataDir);
+    if (!ensureDir(systemsDir) || !ensureDir(dataDir)) {
+        return false;
+    }
 
     const time_t now = std::time(nullptr);
     if (now >= minValidEpoch) {
@@ -125,7 +143,7 @@ bool saveRecord(const std::string &bookPath, BookRecord &record) {
     const std::string filePath = recordPathFor(bookPath);
     FILE *f = std::fopen(filePath.c_str(), "wb");
     if (!f) {
-        ESP_LOGW(tag, "Unable to write %s", filePath.c_str());
+        ESP_LOGW(tag, "Unable to write %s (errno=%d)", filePath.c_str(), errno);
         return false;
     }
     std::fprintf(f,
