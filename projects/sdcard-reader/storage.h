@@ -30,6 +30,7 @@ BookRecord loadRecord(const std::string &bookPath);
 bool saveRecord(const std::string &bookPath, BookRecord &record);
 
 // Scan /sd/systems/fonts for a valid pre-baked glyph pack (.bin) and load it into PSRAM.
-// Returns nullptr when no valid custom font is present (caller uses built-in font).
-uint8_t *loadCustomFont();
+// Supports both RFNT v2 compressed packs and legacy 24x30 packs.
+// Writes loaded byte length to outSize when non-null; returns nullptr if none is valid.
+uint8_t *loadCustomFont(size_t *outSize = nullptr);
 }

@@ -5,12 +5,14 @@
 #include "papers3_refresh.h"
 #include "eh_agent.h"
 #include "fast_test.h"
+#include "font.h"
 #include "orientation.h"
 #include "panel.h"
 #include "remote.h"
 #include "screensaver.h"
 #include "status.h"
 #include "storage.h"
+#include "typeset.h"
 #include "driver/sdspi_host.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
@@ -29,17 +31,25 @@
 #include <vector>
 
 namespace {
-constexpr int margin = 24, row = 38;
+constexpr int margin = 24;
 constexpr size_t framebufferBytes = 540 * 960 / 2;
 // Logical page size for the current rotation.
 int width = 540, height = 960;
 EpdRotation rotation = EPD_ROT_INVERTED_PORTRAIT;
 constexpr int shelfFooterH = 56;
+constexpr int headerFontSize = 19;
 constexpr gpio_num_t powerHoldPin = GPIO_NUM_44;
-extern const uint8_t embeddedFont[] asm("_binary_glyphs_bin_start");
-extern const uint8_t uiAsciiFont[] asm("_binary_ui_ascii_bin_start");
-uint8_t *customFont;
-const uint8_t *activeFont = embeddedFont;
+extern const uint8_t embeddedBody30[] asm("_binary_font_body30_bin_start");
+extern const uint8_t embeddedUi24[] asm("_binary_font_ui24_bin_start");
+extern const uint8_t embeddedUiAscii[] asm("_binary_ui_ascii_bin_start");
+font::Pack body30Pack;
+font::Pack ui24Pack;
+font::Pack uiAsciiPack;
+font::Pack customFontPack;
+uint8_t *customFontBuf;
+bool hasCustomFont;
+typeset::ReadingStyle readingStyle{};
+int currentProgressPermille;
 sdmmc_card_t *card;
 bool busReady;
 FILE *book;
@@ -100,37 +110,59 @@ bool mountCard() {
     config.max_files = 8;
     if (esp_vfs_fat_sdspi_mount("/sd", &host, &slot, &config, &card) != ESP_OK) return false;
     storage::ensureDirectories();
-    if (!customFont) {
-        customFont = storage::loadCustomFont();
-        if (customFont) activeFont = customFont;
+    if (!customFontBuf) {
+        size_t customSize = 0;
+        customFontBuf = storage::loadCustomFont(&customSize);
+        if (customFontBuf) {
+            if (font::initPack(customFontBuf, customSize, customFontPack)) {
+                hasCustomFont = true;
+            } else {
+                heap_caps_free(customFontBuf);
+                customFontBuf = nullptr;
+            }
+        }
     }
     return true;
 }
 
-// Each sorted record holds a BMP code point, advance, and a packed 24x30 glyph.
-const uint8_t *lookupGlyph(const uint8_t *table, unsigned code) {
-    constexpr size_t stride = 363;
-    const unsigned count = table[0] | (table[1] << 8);
-    const uint8_t *base = table + 4;
-    unsigned lo = 0, hi = count;
-    while (lo < hi) {
-        const unsigned mid = lo + (hi - lo) / 2;
-        const auto p = base + mid * stride;
-        if ((p[0] | (unsigned(p[1]) << 8)) < code) lo = mid + 1;
-        else hi = mid;
-    }
-    const auto p = base + lo * stride;
-    if (lo < count && (p[0] | (unsigned(p[1]) << 8)) == code) return p;
-    return nullptr;
+void initEmbeddedFonts() {
+    font::initPack(embeddedBody30, 0, body30Pack);
+    font::initPack(embeddedUi24, 0, ui24Pack);
+    font::initPack(embeddedUiAscii, 0, uiAsciiPack);
 }
 
-const uint8_t *glyph(unsigned code, bool ui = false) {
-    if (ui && code >= 32 && code < 127) {
-        if (const uint8_t *g = lookupGlyph(uiAsciiFont, code)) return g;
-    }
-    if (const uint8_t *g = lookupGlyph(activeFont, code)) return g;
-    const uint8_t *fallback = lookupGlyph(activeFont, 0x25a1);
-    return fallback ? fallback : activeFont + 4;
+typeset::FontSet activeFontSet() {
+    typeset::FontSet fs{};
+    fs.body30 = &body30Pack;
+    fs.ui24 = &ui24Pack;
+    fs.custom = hasCustomFont ? &customFontPack : nullptr;
+    return fs;
+}
+
+void plotPaperPixel(int x, int y, uint8_t gray4, void *) {
+    epd_draw_pixel(x, y, static_cast<uint8_t>(gray4 << 4), paper);
+}
+
+void fillPaperRect(int x, int y, int w, int h, uint8_t gray8, void *) {
+    epd_fill_rect({x, y, w, h}, gray8, paper);
+}
+
+font::Glyph lookupUiGlyph(unsigned code) {
+    font::Glyph g{};
+    if (code >= 32 && code < 127 && font::lookup(uiAsciiPack, code, g)) return g;
+    if (font::lookup(ui24Pack, code, g)) return g;
+    if (font::lookup(ui24Pack, 0x25a1, g)) return g;
+    font::lookup(uiAsciiPack, '?', g);
+    return g;
+}
+
+font::Glyph lookupCoverGlyph(unsigned code) {
+    font::Glyph g{};
+    if (font::lookup(body30Pack, code, g)) return g;
+    if (font::lookup(ui24Pack, code, g)) return g;
+    if (font::lookup(uiAsciiPack, code, g)) return g;
+    font::lookup(uiAsciiPack, '?', g);
+    return g;
 }
 
 template<class Read, class Undo>
@@ -152,115 +184,68 @@ int readChar(Read read, Undo undo) {
     return code;
 }
 
-unsigned glyphSample(const uint8_t *g, int x, int y) {
-    if (x < 0 || x >= 24 || y < 0 || y >= 30) return 15;
-    const unsigned packed = g[3 + y * 12 + x / 2];
-    return (x & 1) ? (packed & 15) : (packed >> 4);
-}
-
-void drawGlyph(int x, int y, const uint8_t *g, bool reading = false) {
-    for (int j = 0; j < 30; ++j) {
-        for (int i = 0; i < 24; ++i) {
-            unsigned level = glyphSample(g, i, j);
-            constexpr uint8_t normalGray[] = {0,0,1,2,3,4,5,6,7,8,9,9,15,15,15,15};
-            if (reading) level = normalGray[level];
-            if (level < 15) epd_draw_pixel(x+i, y+j, level << 4, paper);
-        }
-    }
-}
-
-float cubic1d(float p0, float p1, float p2, float p3, float t) {
-    const float a = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3;
-    const float b = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3;
-    const float c = -0.5f * p0 + 0.5f * p2;
-    return ((a * t + b) * t + c) * t + p1;
-}
-
-float sampleGlyphBicubic(const uint8_t *g, float fx, float fy) {
-    const int ix = static_cast<int>(std::floor(fx));
-    const int iy = static_cast<int>(std::floor(fy));
-    const float tx = fx - ix;
-    const float ty = fy - iy;
-    float rows[4];
-    for (int j = 0; j < 4; ++j) {
-        const int y = iy - 1 + j;
-        rows[j] = cubic1d(static_cast<float>(glyphSample(g, ix - 1, y)),
-                          static_cast<float>(glyphSample(g, ix, y)),
-                          static_cast<float>(glyphSample(g, ix + 1, y)),
-                          static_cast<float>(glyphSample(g, ix + 2, y)), tx);
-    }
-    return cubic1d(rows[0], rows[1], rows[2], rows[3], ty);
-}
-
-// Draw a 24x30 glyph scaled with Catmull-Rom bicubic + smoothstep edge sharpening.
-void drawScaledGlyphCentered(int boxX, int boxY, int boxW, int boxH,
-                             const uint8_t *g, int scalePct) {
-    int minX = 24, maxX = -1, minY = 30, maxY = -1;
-    for (int j = 0; j < 30; ++j) {
-        for (int i = 0; i < 24; ++i) {
-            if (glyphSample(g, i, j) < 14) {
-                minX = std::min(minX, i);
-                maxX = std::max(maxX, i);
-                minY = std::min(minY, j);
-                maxY = std::max(maxY, j);
-            }
-        }
-    }
-    if (maxX < minX) return;
-
-    const int srcW = maxX - minX + 1;
-    const int srcH = maxY - minY + 1;
-    const int dstW = std::max(1, (srcW * scalePct) / 100);
-    const int dstH = std::max(1, (srcH * scalePct) / 100);
-    const int ox = boxX + (boxW - dstW) / 2;
-    const int oy = boxY + (boxH - dstH) / 2;
-
-    constexpr float edgeLo = 5.2f, edgeHi = 9.8f;
-    for (int dy = 0; dy < dstH; ++dy) {
-        const float fy = minY + ((dy + 0.5f) * 100.0f) / scalePct - 0.5f;
-        for (int dx = 0; dx < dstW; ++dx) {
-            const float fx = minX + ((dx + 0.5f) * 100.0f) / scalePct - 0.5f;
-            const float raw = sampleGlyphBicubic(g, fx, fy);
-            const float t = std::clamp((raw - edgeLo) / (edgeHi - edgeLo), 0.0f, 1.0f);
-            const float sharp = t * t * (3.0f - 2.0f * t) * 15.0f;
-            const int level = std::clamp(static_cast<int>(std::lround(sharp)), 0, 15);
-            if (level < 15) epd_draw_pixel(ox + dx, oy + dy, static_cast<uint8_t>(level << 4), paper);
-        }
-    }
-}
-
 int measureText(const std::string &text) {
     int w = 0;
     size_t at = 0;
-    while (at < text.size())
-        w += glyph(readChar([&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-                            [&](int) { --at; }), true)[2];
+    while (at < text.size()) {
+        const auto g = lookupUiGlyph(readChar(
+            [&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
+            [&](int) { --at; }));
+        w += g.advance;
+    }
+    return w;
+}
+
+int measureSmallText(const std::string &text) {
+    int w = 0;
+    size_t at = 0;
+    while (at < text.size()) {
+        const auto g = lookupUiGlyph(readChar(
+            [&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
+            [&](int) { --at; }));
+        w += font::scaledAdvance(g, headerFontSize);
+    }
     return w;
 }
 
 void label(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
-        auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
-                                [&](int) { --at; }), true);
-        if (x + g[2] > width - margin) break;
-        drawGlyph(x, y, g);
-        x += g[2];
+        const auto g = lookupUiGlyph(readChar(
+            [&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
+            [&](int) { --at; }));
+        if (x + g.advance > width - margin) break;
+        font::draw1x(g, x, y, false, plotPaperPixel, nullptr);
+        x += g.advance;
     }
 }
 
 void drawTextUnclipped(const std::string &s, int x, int y) {
     size_t at = 0;
     while (at < s.size()) {
-        auto g = glyph(readChar([&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
-                                [&](int) { --at; }), true);
-        if (x + g[2] > width) break;
-        drawGlyph(x, y, g);
-        x += g[2];
+        const auto g = lookupUiGlyph(readChar(
+            [&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
+            [&](int) { --at; }));
+        if (x + g.advance > width) break;
+        font::draw1x(g, x, y, false, plotPaperPixel, nullptr);
+        x += g.advance;
     }
 }
 
-const panel::TextRenderer panelText{drawTextUnclipped, measureText};
+void drawSmallText(const std::string &s, int x, int y) {
+    size_t at = 0;
+    while (at < s.size()) {
+        const auto g = lookupUiGlyph(readChar(
+            [&] { return at < s.size() ? int(uint8_t(s[at++])) : EOF; },
+            [&](int) { --at; }));
+        const int adv = font::scaledAdvance(g, headerFontSize);
+        if (x + adv > width) break;
+        font::drawScaled(g, x, y, headerFontSize, false, plotPaperPixel, nullptr);
+        x += adv;
+    }
+}
+
+const panel::TextRenderer panelText{drawTextUnclipped, measureText, drawSmallText, measureSmallText};
 
 void beginPage() {
     std::memset(paper, 0xff, framebufferBytes);
@@ -307,9 +292,9 @@ std::string truncateText(const std::string &text, int maxWidth) {
     size_t at = 0, cut = 0;
     while (at < text.size()) {
         const size_t before = at;
-        const int adv = glyph(readChar(
+        const int adv = lookupUiGlyph(readChar(
             [&] { return at < text.size() ? int(uint8_t(text[at++])) : EOF; },
-            [&](int) { --at; }), true)[2];
+            [&](int) { --at; })).advance;
         if (used + adv + dotsW > maxWidth) {
             cut = before;
             break;
@@ -386,8 +371,8 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
     const int coverX = cx + (cellW - coverW) / 2;
     const int coverY = cy + (availH - coverH) / 2;
 
-    const uint8_t *bigGlyph = glyph(firstCoverCodepoint(title), true);
-    const int scalePct = landscape ? 240 : 300;
+    const font::Glyph bigGlyph = lookupCoverGlyph(firstCoverCodepoint(title));
+    const int scalePct = landscape ? 195 : 245;
 
     if (isDir) {
         const int tabW = (coverW * 42) / 100;
@@ -399,7 +384,8 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
         epd_fill_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0xe0, paper);
         epd_draw_rect({coverX, coverY + tabH, coverW, coverH - tabH}, 0x20, paper);
         epd_draw_hline(coverX + 1, coverY + tabH, tabW - 2, 0xe0, paper);
-        drawScaledGlyphCentered(coverX, coverY + tabH, coverW, coverH - tabH, bigGlyph, scalePct);
+        font::drawScaledCentered(bigGlyph, coverX, coverY + tabH, coverW, coverH - tabH,
+                                 scalePct, plotPaperPixel, nullptr);
     } else {
         // Book cover shadow, spine band, inner frame, and large first character.
         constexpr int spineW = 14;
@@ -410,8 +396,9 @@ void drawBookCard(int cx, int cy, int cellW, int cellH, bool landscape,
         epd_draw_rect({coverX, coverY, coverW, coverH}, 0x20, paper);
         epd_draw_rect({coverX + spineW + 8, coverY + 10,
                        coverW - spineW - 16, coverH - 20}, 0xb0, paper);
-        drawScaledGlyphCentered(coverX + spineW + 8, coverY + 10,
-                                coverW - spineW - 16, coverH - 20, bigGlyph, scalePct);
+        font::drawScaledCentered(bigGlyph, coverX + spineW + 8, coverY + 10,
+                                 coverW - spineW - 16, coverH - 20, scalePct,
+                                 plotPaperPixel, nullptr);
     }
 
     const std::string display = truncateText(title, cellW);
@@ -468,10 +455,10 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
     shelfPage = 0;
     DIR *dir = mountCard() ? opendir(directory.c_str()) : nullptr;
     if (!dir) {
-        if (customFont) {
-            activeFont = embeddedFont;
-            heap_caps_free(customFont);
-            customFont = nullptr;
+        if (customFontBuf) {
+            hasCustomFont = false;
+            heap_caps_free(customFontBuf);
+            customFontBuf = nullptr;
         }
         if (card) {
             esp_vfs_fat_sdcard_unmount("/sd", card);
@@ -515,37 +502,16 @@ void scan(size_t requestedPage = 0, papers3::Update update = papers3::Update::no
 
 // Layout is shared by painting and lazy reconstruction of earlier page offsets.
 long layout(long offset, bool paint) {
-    clearerr(book);
-    bool ok = fseek(book, offset, SEEK_SET) == 0;
-    int x = margin, y = margin;
-    while (ok && y+30 <= height-margin) {
-        long start = ftell(book);
-        int c = readChar([] { return fgetc(book); }, [](int byte) { ungetc(byte, book); });
-        if (c == EOF) break;
-        if (c == 0xfeff && start == 0) continue;
-        if (c == '\r') {
-            int next = fgetc(book);
-            if (next != EOF && next != '\n') ungetc(next, book);
-            c = '\n';
-        }
-        if (c == '\n') { x = margin; y += row; continue; }
-        auto g = glyph(c == '\t' ? ' ' : c);
-        int advance = g[2] * (c == '\t' ? 4 : 1);
-        if (x + advance > width-margin) {
-            x = margin;
-            y += row;
-            if (y+30 > height-margin) {
-                ok = fseek(book, start, SEEK_SET) == 0;
-                break;
-            }
-        }
-        if (paint) drawGlyph(x, y, g, true);
-        x += advance;
-    }
-    long end = ftell(book);
-    int peek = fgetc(book);
-    if (!ok || end < 0 || ferror(book)) return -1;
-    return peek == EOF ? 0 : end;
+    const typeset::DrawCallbacks cb{plotPaperPixel, fillPaperRect, nullptr};
+    return typeset::layoutPage(book, offset, width, height, readingStyle,
+                               activeFontSet(), paint, cb);
+}
+
+std::string currentBookTitle() {
+    if (path.empty()) return "";
+    const size_t slash = path.rfind('/');
+    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    return stripName(base);
 }
 
 bool loadLegacyNvsBookmark(const std::string &candidatePath, Bookmark &out) {
@@ -605,17 +571,62 @@ void saveRotationLock() {
     nvs_commit(store);
 }
 
-bool paintReadingContent() {
+void loadReadingStyle() {
+    if (!store) return;
+    uint8_t v = 0;
+    if (nvs_get_u8(store, "fsize", &v) == ESP_OK && v < 4) readingStyle.sizeIndex = v;
+    if (nvs_get_u8(store, "lspace", &v) == ESP_OK && v < 3) readingStyle.spacingIndex = v;
+    if (nvs_get_u8(store, "rhdr", &v) == ESP_OK) readingStyle.showHeader = v != 0;
+}
+
+void saveReadingStyle() {
+    if (!store) return;
+    nvs_set_u8(store, "fsize", readingStyle.sizeIndex);
+    nvs_set_u8(store, "lspace", readingStyle.spacingIndex);
+    nvs_set_u8(store, "rhdr", readingStyle.showHeader ? 1 : 0);
+    nvs_commit(store);
+}
+
+panel::ReadingContext buildReadingContext() {
+    panel::ReadingContext ctx{};
+    ctx.active = (view == View::reading);
+    ctx.style = readingStyle;
+    ctx.bookTitle = currentBookTitle();
+    ctx.pageNumber = static_cast<uint32_t>(page + 1);
+    ctx.progressPermille = currentProgressPermille;
+    return ctx;
+}
+
+bool paintReadingContent(const status::Snapshot &snap) {
     beginPage();
-    long next = layout(offsets[page-basePage], true);
+    const long curOffset = offsets[page - basePage];
+    const long next = layout(curOffset, true);
     if (next < 0) return false;
     hasNext = next > 0;
-    if (hasNext && offsets.size() == page-basePage+1) offsets.push_back(next);
+    if (hasNext && offsets.size() == page - basePage + 1) offsets.push_back(next);
+
+    if (fileInfo.st_size > 0) {
+        if (!hasNext) {
+            currentProgressPermille = 1000;
+        } else {
+            const long long num = static_cast<long long>(next) * 1000LL;
+            currentProgressPermille = static_cast<int>(
+                std::clamp<long long>(num / fileInfo.st_size, 1, 999));
+        }
+    } else {
+        currentProgressPermille = 0;
+    }
+
+    if (readingStyle.showHeader) {
+        const typeset::PageMetrics pm = typeset::computeMetrics(width, height, readingStyle);
+        panel::drawReadingHeader(paper, width, pm.marginX, snap, currentBookTitle(),
+                                 currentProgressPermille, panelText);
+    }
     return true;
 }
 
 bool render(papers3::Update update = papers3::Update::normal) {
-    if (!paintReadingContent()) { errorPage(Issue::file); return false; }
+    if (!paintReadingContent(status::read())) { errorPage(Issue::file); return false; }
     // Paired bands finish page turns sooner with the same per-pixel waveform.
     return papers3::refresh(update, papers3::BandTiming::paired);
 }
@@ -651,7 +662,7 @@ void drawFastTestSummary(const status::Snapshot &snap) {
 void present(papers3::Update update = papers3::Update::normal, bool release = false) {
     const status::Snapshot snap = status::read();
     if (view == View::reading) {
-        if (!paintReadingContent()) { errorPage(Issue::file); return; }
+        if (!paintReadingContent(snap)) { errorPage(Issue::file); return; }
     } else if (view == View::shelf) {
         drawShelfContent(snap);
     } else if (view == View::fastTest) {
@@ -660,7 +671,8 @@ void present(papers3::Update update = papers3::Update::normal, bool release = fa
         drawErrorContent(snap);
     }
     if (overlay != panel::Overlay::none) {
-        panel::drawOverlay(paper, width, height, overlay, snap, rotationLocked, panelText);
+        panel::drawOverlay(paper, width, height, overlay, snap, rotationLocked,
+                           buildReadingContext(), panelText);
     }
     papers3::refresh(update, papers3::BandTiming::paired);
     if (release) papers3::releasePower();
@@ -801,8 +813,17 @@ void tap(int x,int y) {
     }
 }
 
+void reflowCurrentReadingPage() {
+    if (view != View::reading || offsets.empty()) return;
+    const long anchor = offsets[page - basePage];
+    offsets.assign(1, anchor);
+    basePage = page;
+    present(papers3::Update::normal, true);
+}
+
 void handleOverlayTap(int x, int y) {
-    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay);
+    const bool readingActive = (view == View::reading);
+    const panel::Hit hit = panel::hitTest(x, y, width, height, overlay, readingActive);
     switch (hit) {
     case panel::Hit::none:
         return;
@@ -838,6 +859,36 @@ void handleOverlayTap(int x, int y) {
     case panel::Hit::debugFastTest:
         overlay = panel::Overlay::none;
         runFastRefreshTest();
+        return;
+    case panel::Hit::fontSize0:
+    case panel::Hit::fontSize1:
+    case panel::Hit::fontSize2:
+    case panel::Hit::fontSize3: {
+        const uint8_t nextSize = static_cast<uint8_t>(
+            static_cast<int>(hit) - static_cast<int>(panel::Hit::fontSize0));
+        if (readingStyle.sizeIndex != nextSize) {
+            readingStyle.sizeIndex = nextSize;
+            saveReadingStyle();
+            reflowCurrentReadingPage();
+        }
+        return;
+    }
+    case panel::Hit::spacing0:
+    case panel::Hit::spacing1:
+    case panel::Hit::spacing2: {
+        const uint8_t nextSp = static_cast<uint8_t>(
+            static_cast<int>(hit) - static_cast<int>(panel::Hit::spacing0));
+        if (readingStyle.spacingIndex != nextSp) {
+            readingStyle.spacingIndex = nextSp;
+            saveReadingStyle();
+            reflowCurrentReadingPage();
+        }
+        return;
+    }
+    case panel::Hit::toggleHeader:
+        readingStyle.showHeader = !readingStyle.showHeader;
+        saveReadingStyle();
+        reflowCurrentReadingPage();
         return;
     }
 }
@@ -965,11 +1016,13 @@ extern "C" void app_main() {
             if (orientation::read(pose)) { applyRotation(pose); break; }
         }
     }
+    initEmbeddedFonts();
     status::begin(true);
     remote::begin();
     if (nvs_open("sdreader", NVS_READWRITE, &store) != ESP_OK)
         ESP_LOGW("reader", "Unable to open bookmark storage");
     loadRotationLock();
+    loadReadingStyle();
     scan();
     // Stage 1: show screensaver and release EPD rails after 10 minutes idle.
     // Stage 2: power off on battery after 1 hour idle.
@@ -1063,7 +1116,7 @@ extern "C" void app_main() {
             travel = std::max(travel, std::max(std::abs(ex - sx), std::abs(ey - sy)));
             // Long-press on the Power tile in the control panel opens the bottom Debug drawer.
             if (overlay == panel::Overlay::control && travel <= 24 &&
-                panel::inPowerTile(sx, sy, width, height) &&
+                panel::inPowerTile(sx, sy, width, height, view == View::reading) &&
                 now - pressStart >= longPressTime) {
                 tracking = false;
                 ignoreTouchRelease = true;
