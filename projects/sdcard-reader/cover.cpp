@@ -15,8 +15,8 @@ namespace {
 constexpr char tag[] = "cover";
 constexpr uint16_t kThumbW = 120;
 constexpr uint16_t kThumbH = 166;
-constexpr int kMaxSrcW = 1600;
-constexpr int kMaxSrcH = 2200;
+constexpr int kMaxSrcW = 1200;
+constexpr int kMaxSrcH = 1800;
 constexpr size_t kMaxCoverBytes = 2 * 1024 * 1024;
 
 enum class ImgFmt { png, jpg, bmp };

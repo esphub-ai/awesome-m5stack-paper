@@ -359,30 +359,42 @@ bool isEpubPackageDir(const std::string &dirPath) {
     return found;
 }
 
-bool Book::scanPackageDirectory(const std::string &relDir, int depth) {
-    if (depth > 8 || entries_.size() >= 4096) return true;
-    const std::string fullDir = relDir.empty() ? baseDir_ : (baseDir_ + "/" + relDir);
-    DIR *dir = opendir(fullDir.c_str());
-    if (!dir) return false;
+bool Book::scanPackageDirectory(const std::string &relDir, int maxDepth) {
+    struct PendingDir {
+        std::string rel;
+        int depth;
+    };
+    std::vector<PendingDir> queue;
+    queue.push_back({relDir, 0});
 
-    while (auto entry = readdir(dir)) {
-        std::string name(entry->d_name);
-        if (name.empty() || name[0] == '.') continue;
-        const std::string childRel = relDir.empty() ? name : (relDir + "/" + name);
-        const std::string childFull = baseDir_ + "/" + childRel;
-        struct stat st{};
-        if (stat(childFull.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            scanPackageDirectory(childRel, depth + 1);
-        } else if (S_ISREG(st.st_mode)) {
-            if (entries_.size() >= 4096) break;
-            const uint32_t sz = st.st_size > 0
-                                    ? static_cast<uint32_t>(std::min<int64_t>(st.st_size, UINT32_MAX))
-                                    : 0u;
-            entries_.push_back({childRel, 0, sz, sz, 0});
+    for (size_t qi = 0; qi < queue.size() && entries_.size() < 4096; ++qi) {
+        const std::string curRel = queue[qi].rel;
+        const int depth = queue[qi].depth;
+        const std::string fullDir = curRel.empty() ? baseDir_ : (baseDir_ + "/" + curRel);
+        DIR *dir = opendir(fullDir.c_str());
+        if (!dir) continue;
+
+        while (auto entry = readdir(dir)) {
+            std::string name(entry->d_name);
+            if (name.empty() || name[0] == '.') continue;
+            const std::string childRel = curRel.empty() ? name : (curRel + "/" + name);
+            const std::string childFull = baseDir_ + "/" + childRel;
+            struct stat st{};
+            if (stat(childFull.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                if (depth < maxDepth && queue.size() < 512) {
+                    queue.push_back({childRel, depth + 1});
+                }
+            } else if (S_ISREG(st.st_mode)) {
+                if (entries_.size() >= 4096) break;
+                const uint32_t sz = st.st_size > 0
+                                        ? static_cast<uint32_t>(std::min<int64_t>(st.st_size, UINT32_MAX))
+                                        : 0u;
+                entries_.push_back({childRel, 0, sz, sz, 0});
+            }
         }
+        closedir(dir);
     }
-    closedir(dir);
     return !entries_.empty();
 }
 
@@ -953,7 +965,7 @@ bool Book::open(const std::string &filePath) {
         isDir_ = true;
         baseDir_ = filePath;
         while (baseDir_.size() > 1 && baseDir_.back() == '/') baseDir_.pop_back();
-        if (!scanPackageDirectory("", 0)) {
+        if (!scanPackageDirectory("", 8)) {
             close();
             return false;
         }

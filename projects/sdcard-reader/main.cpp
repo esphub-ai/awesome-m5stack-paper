@@ -18,11 +18,13 @@
 #include "driver/sdspi_host.h"
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
 #include <dirent.h>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <sys/stat.h>
 #include "nvs.h"
 #include "mbedtls/sha256.h"
@@ -527,6 +529,7 @@ void drawShelfContent(const status::Snapshot &snap) {
         const int cx = margin + c * (g.cellW + g.colGap);
         const int cy = g.top + r * (g.cellH + g.rowGap);
         drawBookCard(cx, cy, g.cellW, g.cellH, g.landscape, files[shelfPage * perPage + i]);
+        vTaskDelay(1);
     }
     const size_t totalPages = (files.size() + perPage - 1) / perPage;
     if (totalPages > 1) {
@@ -678,11 +681,11 @@ Bookmark loadProgress() {
         if (loadLegacyNvsBookmark(legacyPath, pos)) return pos;
     }
     if (store) {
-        LegacyProgress last{};
-        size_t n = sizeof(last);
-        if (nvs_get_blob(store, "last", &last, &n) == ESP_OK && n == sizeof(last) &&
-            last.path[sizeof(last.path) - 1] == 0 && path == last.path)
-            return {0, last.page, last.offset, last.size, last.modified};
+        auto last = std::make_unique<LegacyProgress>();
+        size_t n = sizeof(LegacyProgress);
+        if (nvs_get_blob(store, "last", last.get(), &n) == ESP_OK && n == sizeof(LegacyProgress) &&
+            last->path[sizeof(last->path) - 1] == 0 && path == last->path)
+            return {0, last->page, last->offset, last->size, last->modified};
     }
     return {};
 }
@@ -1413,6 +1416,10 @@ void shutdownWithScreensaver() {
 }
 
 extern "C" void app_main() {
+    ESP_LOGI("reader", "Boot reset_reason=%d free_dram=%lu free_psram=%lu",
+             static_cast<int>(esp_reset_reason()),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     ESP_ERROR_CHECK(eh_agent_start());
     ESP_ERROR_CHECK(eh_manage_wifi());
     paper = papers3::initDisplay();
