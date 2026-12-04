@@ -110,6 +110,8 @@ std::vector<long> offsets;
 bool hasNext;
 bool sleeping;
 bool rotationLocked;
+constexpr int fastRefreshesPerClean = 10;
+int fastRefreshesSinceClean;
 uint8_t *paper;
 lgfx::Touch_GT911 touchPanel;
 
@@ -432,12 +434,35 @@ void drawErrorContent(const status::Snapshot &snap) {
     if (issue == Issue::file) button("返回目录", top+270);
 }
 
+// Route every screen update through one refresh policy gate:
+// - Explicit Update::clean always performs a forced clean refresh and resets the counter.
+// - Non-clean fast refreshes promote to Update::clean on every 10th refresh unless
+//   allowAutoClean is false (e.g. entering a book from the shelf).
+bool refreshScreen(papers3::Update update,
+                   papers3::BandTiming timing = papers3::BandTiming::paired,
+                   bool allowAutoClean = true) {
+    papers3::Update effective = update;
+    if (effective != papers3::Update::clean && allowAutoClean &&
+        fastRefreshesSinceClean >= fastRefreshesPerClean - 1) {
+        effective = papers3::Update::clean;
+    }
+    const bool ok = papers3::refresh(effective, timing);
+    if (ok) {
+        if (effective == papers3::Update::clean) {
+            fastRefreshesSinceClean = 0;
+        } else {
+            ++fastRefreshesSinceClean;
+        }
+    }
+    return ok;
+}
+
 void errorPage(Issue which, papers3::Update update = papers3::Update::normal) {
     issue = which;
     view = View::error;
     overlay = panel::Overlay::none;
     drawErrorContent(status::read());
-    papers3::refresh(update);
+    refreshScreen(update, papers3::BandTiming::staggered);
     papers3::releasePower();
 }
 
@@ -554,7 +579,7 @@ void drawShelfContent(const status::Snapshot &snap) {
 void shelf(papers3::Update update = papers3::Update::normal) {
     view = View::shelf;
     drawShelfContent(status::read());
-    papers3::refresh(update, papers3::BandTiming::paired);
+    refreshScreen(update, papers3::BandTiming::paired);
     papers3::releasePower();
 }
 
@@ -803,10 +828,10 @@ bool paintReadingContent(const status::Snapshot &snap) {
     return true;
 }
 
-bool render(papers3::Update update = papers3::Update::normal) {
-    if (!paintReadingContent(status::read())) { errorPage(Issue::file); return false; }
+bool render(papers3::Update update = papers3::Update::normal, bool allowAutoClean = true) {
+    if (!paintReadingContent(status::read())) { errorPage(Issue::file, update); return false; }
     // Paired bands finish page turns sooner with the same per-pixel waveform.
-    return papers3::refresh(update, papers3::BandTiming::paired);
+    return refreshScreen(update, papers3::BandTiming::paired, allowAutoClean);
 }
 
 int fastTestButtonTop(int idx) {
@@ -840,7 +865,7 @@ void drawFastTestSummary(const status::Snapshot &snap) {
 void present(papers3::Update update = papers3::Update::normal, bool release = false) {
     const status::Snapshot snap = status::read();
     if (view == View::reading) {
-        if (!paintReadingContent(snap)) { errorPage(Issue::file); return; }
+        if (!paintReadingContent(snap)) { errorPage(Issue::file, update); return; }
     } else if (view == View::shelf) {
         drawShelfContent(snap);
     } else if (view == View::fastTest) {
@@ -852,7 +877,7 @@ void present(papers3::Update update = papers3::Update::normal, bool release = fa
         panel::drawOverlay(paper, width, height, overlay, snap, rotationLocked,
                            buildReadingContext(), panelText);
     }
-    papers3::refresh(update, papers3::BandTiming::paired);
+    refreshScreen(update, papers3::BandTiming::paired);
     if (release) papers3::releasePower();
 }
 
@@ -867,6 +892,7 @@ void runFastRefreshTest() {
     overlay = panel::Overlay::none;
     const bool cardReady = card != nullptr || mountCard();
     fastResult = fast_test::run(paper, rotation, width, height, cardReady, touchSampled, panelText);
+    fastRefreshesSinceClean = 0; // fast_test::run finishes with a clean refresh.
     present(papers3::Update::normal, true);
 }
 
@@ -881,10 +907,12 @@ bool loadEpubChapterAt(size_t spineIdx, long startOffset, uint32_t startPage) {
     return true;
 }
 
-void openBook(const std::string &file) {
+void openBook(const std::string &file,
+              papers3::Update update = papers3::Update::normal,
+              bool allowAutoClean = false) {
     path = file;
     closeBook();
-    if (stat(path.c_str(), &fileInfo) != 0) { errorPage(Issue::file); return; }
+    if (stat(path.c_str(), &fileInfo) != 0) { errorPage(Issue::file, update); return; }
     const Bookmark saved = loadProgress();
     const bool fileUnchanged = saved.size == fileInfo.st_size &&
                                saved.modified == fileInfo.st_mtime && saved.offset >= 0;
@@ -893,7 +921,7 @@ void openBook(const std::string &file) {
         ESP_LOGI("reader", "Opening EPUB %s", path.c_str());
         if (!epubBook.open(path)) {
             ESP_LOGW("reader", "Failed to open EPUB %s", path.c_str());
-            errorPage(Issue::file);
+            errorPage(Issue::file, update);
             return;
         }
         isEpubBook = true;
@@ -915,7 +943,7 @@ void openBook(const std::string &file) {
         }
         if (!loadEpubChapterAt(targetCh, targetOff, targetPage)) {
             closeBook();
-            errorPage(Issue::file);
+            errorPage(Issue::file, update);
             return;
         }
         if (targetOff >= static_cast<long>(epubChapterText.size())) {
@@ -924,7 +952,7 @@ void openBook(const std::string &file) {
         }
     } else {
         book = fopen(path.c_str(), "rb");
-        if (!book) { errorPage(Issue::file); return; }
+        if (!book) { errorPage(Issue::file, update); return; }
         const bool resume = fileUnchanged &&
                             (saved.offset == 0 || saved.offset < fileInfo.st_size);
         basePage = page = resume ? saved.page : 0;
@@ -933,14 +961,15 @@ void openBook(const std::string &file) {
 
     view = View::reading;
     overlay = panel::Overlay::none;
-    // Use a clean refresh when entering reading view from the shelf to eliminate any border/cover ghosting.
-    if (render(papers3::Update::clean)) saveProgress();
+    // Entering a book from the shelf uses a fast refresh (no clean flash);
+    // callers like wake() still pass Update::clean explicitly.
+    if (render(update, allowAutoClean)) saveProgress();
 }
 
 void goShelf() {
     closeBook();
     overlay = panel::Overlay::none;
-    scan(0, papers3::Update::normal);
+    scan(0, papers3::Update::clean);
 }
 
 // Bands follow native panel rows. Pick the order that sweeps from the logical
@@ -1319,7 +1348,7 @@ void enterSleep() {
     ESP_LOGI("reader", "Entering screensaver standby");
     const bool cardReady = card != nullptr || mountCard();
     screensaver::render(paper, rotation, width, height, cardReady, centered);
-    papers3::refresh(papers3::Update::clean);
+    refreshScreen(papers3::Update::clean, papers3::BandTiming::staggered);
     papers3::releasePower();
     // Unmount SD while sleeping: zero background SPI polling and safe card swap during standby.
     unmountCard(true);
@@ -1330,7 +1359,7 @@ void enterScreenOff() {
     overlay = panel::Overlay::none;
     ESP_LOGI("reader", "Clearing screen and entering standby");
     beginPage();
-    papers3::refresh(papers3::Update::clean);
+    refreshScreen(papers3::Update::clean, papers3::BandTiming::staggered);
     papers3::releasePower();
     unmountCard(true);
 }
@@ -1343,25 +1372,25 @@ void wake() {
     if (view == View::reading && !path.empty()) {
         if (!mountCard()) {
             directory = storage::booksDir;
-            errorPage(Issue::card, papers3::Update::normal);
+            errorPage(Issue::card, papers3::Update::clean);
             return;
         }
         struct stat st{};
         if (stat(path.c_str(), &st) == 0 &&
             (S_ISREG(st.st_mode) || (S_ISDIR(st.st_mode) && hasExtension(path, ".epub")))) {
-            openBook(path);
+            openBook(path, papers3::Update::clean, true);
         } else {
             directory = storage::booksDir;
-            scan(0, papers3::Update::normal);
+            scan(0, papers3::Update::clean);
         }
         return;
     }
     if (view == View::shelf || view == View::error) {
         const size_t prevShelfPage = (view == View::shelf) ? shelfPage : 0;
-        scan(prevShelfPage, papers3::Update::normal);
+        scan(prevShelfPage, papers3::Update::clean);
         return;
     }
-    present(papers3::Update::normal, true);
+    present(papers3::Update::clean, true);
 }
 
 // Lightweight awake-only SD card hot-plug detector (PaperS3 has no hardware CD pin).
@@ -1373,9 +1402,10 @@ bool pollSdHotplug() {
         vTaskDelay(pdMS_TO_TICKS(80));
         if (sdmmc_get_status(card) == ESP_OK) return false;
         ESP_LOGW("reader", "SD card removed while awake");
+        const bool leavingReading = (view == View::reading);
         unmountCard(true);
         directory = storage::booksDir;
-        errorPage(Issue::card, papers3::Update::normal);
+        errorPage(Issue::card, leavingReading ? papers3::Update::clean : papers3::Update::normal);
         return true;
     }
 
@@ -1410,7 +1440,7 @@ void shutdownWithScreensaver() {
     ESP_LOGI("reader", "Manual shutdown with screensaver");
     const bool cardReady = card != nullptr || mountCard();
     screensaver::render(paper, rotation, width, height, cardReady, centered);
-    papers3::refresh(papers3::Update::clean);
+    refreshScreen(papers3::Update::clean, papers3::BandTiming::staggered);
     powerOff();
 }
 }
