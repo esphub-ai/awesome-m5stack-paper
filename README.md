@@ -2,6 +2,15 @@
 
 EspHub projects and firmware examples for the **M5Stack Paper** series (`m5stack/paper-color`, `m5stack/paper-diy`, `m5stack/paper-v11`, `m5stack/papermono`, `m5stack/papermono-lite`, `m5stack/papers3`).
 
+## On EspHub
+
+[EspHub](https://esphub.ai) gives coding agents such as Claude Code, Codex, and Cursor MCP tools to build, wirelessly OTA-flash, roll back, and remotely access ESP32 boards. The projects in this repository are published to the EspHub catalog and can be installed over the air.
+
+- **Board pages:** [M5Stack Paper Color](https://esphub.ai/boards/m5stack/paper-color) · [M5Stack PaperDIY](https://esphub.ai/boards/m5stack/paper-diy) · [M5Stack Paper v1.1](https://esphub.ai/boards/m5stack/paper-v11) · [M5Stack PaperMono](https://esphub.ai/boards/m5stack/papermono) · [M5Stack PaperMono-Lite](https://esphub.ai/boards/m5stack/papermono-lite) · [M5Stack PaperS3](https://esphub.ai/boards/m5stack/papers3) · [M5Stack CoreInk](https://esphub.ai/boards/m5stack/coreink)
+- **Project pages:** [Paper Color Factory Demo](https://esphub.ai/projects/paper-color-factory-demo) · [Paper Color GitHub Trending](https://esphub.ai/projects/paper-color-github-trending) · [PaperS3 Hacker News](https://esphub.ai/projects/papers3-hacker-news) · [PaperDIY Factory Demo](https://esphub.ai/projects/paperdiy-factory-demo) · [PaperMono E-Paper Refresh Lab](https://esphub.ai/projects/papermono-e-paper-refresh-lab) · [PaperS3 Factory Demo](https://esphub.ai/projects/papers3-factory-demo) · [sdcard-reader](https://esphub.ai/projects/sdcard-reader) · [PaperS3 X Trends](https://esphub.ai/projects/papers3-x-trends)
+- **Compare:** [ESP32-S3 boards with display](https://esphub.ai/boards/best/esp32-s3-display) · [ESP32 boards for voice & AI assistants](https://esphub.ai/boards/best/esp32-voice-ai) · [ESP32 e-paper boards](https://esphub.ai/boards/best/esp32-epaper) · [Battery-powered ESP32 boards](https://esphub.ai/boards/best/esp32-battery)
+- **Browse:** [All M5Stack boards](https://esphub.ai/boards/m5stack) · [All ESP32 boards](https://esphub.ai/boards) · [All projects](https://esphub.ai/projects)
+
 ## Supported Boards
 
 | Board ID | Model | SoC | Flash | PSRAM | `m5_board_id` |
